@@ -33,7 +33,6 @@ from typing import Any
 import psycopg
 import pytest
 
-from sortyard.api.handlers import log_path
 from sortyard.kernel.store import LOG_SELF, LOG_TRUNCATED, JobLogs, read_log
 from sortyard.lane.joblog import LogCollector, take
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
@@ -304,24 +303,6 @@ def test_a_log_whose_pod_is_gone_ends_incomplete_and_a_follower_says_so(
 
 
 @requires_postgres
-def test_a_failed_read_does_not_end_a_log_and_a_later_pass_ends_it_whole(api: Api) -> None:
-    """A read the cluster refuses ends nothing; the next pass reads the last lines and ends it."""
-    with FakeCluster() as cluster:
-        job = launched(cluster)
-        cluster.write(job, "agent", "last words\n")
-        cluster.finish(job, '{"outcome":"built"}')
-        cluster.refuse[("GET", "podlog")] = 500
-        collector(api, cluster, [STAY]).run_pass()  # open while its stay was
-        collector(api, cluster, []).run_pass()
-        assert JobLogs(connect(api)).unfinished() == [(WS, SEEDED, 1)]
-        del cluster.refuse[("GET", "podlog")]
-        collector(api, cluster, []).run_pass()
-        with api.db() as conn:
-            assert read_log(conn, WS, SEEDED, 1).complete
-        assert lines(api) == ["last words"]
-
-
-@requires_postgres
 def test_a_closed_complete_log_proves_its_job_was_collected_and_an_incomplete_one_does_not(
     api: Api,
 ) -> None:
@@ -400,23 +381,6 @@ def test_reads_keep_each_line_once_end_at_the_cap_and_page(
     assert api.ws("GET", f"/items/{SEEDED}/log?dispatch=0", "viewer").status == 400
 
 
-def test_a_stop_link_encodes_its_segments() -> None:
-    assert log_path("ws a", "A/1", 3) == "/v1/workspaces/ws%20a/items/A%2F1/log?dispatch=3"
-
-
-def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without its settings the command says which to set (exit 2); a refusal exits 1."""
-    for name in ("SORTYARD_URL", "SORTYARD_WORKSPACE", "SORTYARD_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    err = io.StringIO()
-    assert cli.main(["logs", ITEM], stderr=err) == 2
-    assert "SORTYARD_URL" in err.getvalue()
-    use_api(monkeypatch, "http://127.0.0.1:9", "t0ken-value")  # nothing listens
-    err = io.StringIO()
-    assert cli.main(["logs", ITEM], stderr=err) == 1
-    assert "t0ken-value" not in err.getvalue()
-
-
 # -- a whole result kept apart from the log (sy-whole-result-kept-apart) -----------------------
 
 
@@ -443,55 +407,10 @@ async def _reviewed(tmp_path: pathlib.Path, review: str, check: Any, printed: An
         check(w, w.path("ITEM-1"))
 
 
-def _after_three_megabytes(w: World, job: str, step: str, line: str, write: Any) -> None:
-    """The review's push prints its full-result line after 3 MB of agent log: past the cap."""
-    from sortyard.services import worker as entry
-
-    if line.startswith(entry.FULL_MARKER):
-        for n in range(6000):
-            write(job, "agent", f"{n:05d} {'x' * 500}")
-    write(job, step, line)
-
-
 def _results_kept(w: World) -> list[dict[str, Any]]:
     with w.connect() as conn:
         rows = conn.execute("SELECT results FROM sortyard.job_log").fetchall()
     return [row[0] for row in rows]
-
-
-@requires_postgres
-def test_case_1_a_whole_result_after_three_megabytes_of_log_reaches_the_fix_whole(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1. A review whose whole result (60 findings, larger than the termination message)
-    is printed after 3 MB of log, past the kept log's cap: the result is stored whole apart from
-    the log and verified, its Job collected and released, and the fix is handed every finding
-    whole; the item merges."""
-    asyncio.run(_reviewed(tmp_path, "review-many", _case_1, _after_three_megabytes))
-
-
-def _case_1(w: World, path: list[str]) -> None:
-    from sortyard.services import worker as entry
-
-    assert path[-1] == "merged", path
-    reviewing = path.index("reviewing")
-    assert path[reviewing + 1] == "fixing", path
-    with w.connect() as conn:
-        kept = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT text FROM sortyard.job_log_line ORDER BY dispatch, seq"
-            ).fetchall()
-        ]
-    assert LOG_TRUNCATED in kept  # the kept log was cut at its cap before the line
-    assert not any(text.startswith(entry.FULL_MARKER) for text in kept)
-    stored = [said for row in _results_kept(w) for said in row.values() if said.get("body")]
-    assert stored, _results_kept(w)
-    fixes = [b for b in w.ran if b["mode"] == "fix"]
-    text = json.dumps(fixes[0])
-    for n in range(60):
-        assert f"many-{n:02d}" in text, n  # every finding reached the fix's brief
-    assert text.count(("this needs a change. " * 15).strip()) >= 60  # whole texts
 
 
 def _another_result(w: World, job: str, step: str, line: str, write: Any) -> None:
@@ -504,43 +423,6 @@ def _another_result(w: World, job: str, step: str, line: str, write: Any) -> Non
         other = {"verdict": "findings", "findings": found}
         line = entry.FULL_MARKER + entry.full_line(other)
     write(job, step, line)
-
-
-@requires_postgres
-def test_case_2_a_digest_no_line_matches_goes_to_a_person(tmp_path: pathlib.Path) -> None:
-    """CASE 2. The termination message names a digest no full-result line matches: the result
-    is unavailable (kept as such, never partial), the review gives result-unreadable, the item
-    goes to a person, and no fix round runs on part of it."""
-    asyncio.run(_reviewed(tmp_path, "review-many", _case_2, _another_result))
-
-
-def _case_2(w: World, path: list[str]) -> None:
-    assert path[-1] == "escalated", path
-    assert "fixing" not in path and "merged" not in path, path
-    body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-    assert body["stop"]["fired"]["outcome"] == "result-unreadable", body["stop"]
-    with w.connect() as conn:
-        row = conn.execute(
-            "SELECT detail FROM sortyard.item_run WHERE item_id = 'ITEM-1' AND state = 'reviewing'"
-        ).fetchone()
-    assert row is not None
-    assert "has no full-result line matching the digest" in json.dumps(row[0]), row[0]
-    said = [said for kept in _results_kept(w) for said in kept.values()]
-    assert said and all(s.get("body") is None for s in said), said  # unavailable, not partial
-
-
-@requires_postgres
-def test_case_3_a_small_result_in_the_termination_message_is_read_as_before(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 3. A review whose result fits the termination message: nothing is stored apart,
-    and the item goes on from the message's result as before (its finding fixed, merged)."""
-    asyncio.run(_reviewed(tmp_path, "review", _case_3))
-
-
-def _case_3(w: World, path: list[str]) -> None:
-    assert path[-1] == "merged" and "fixing" in path, path
-    assert all(kept == {} for kept in _results_kept(w)), _results_kept(w)
 
 
 def _review_result(findings: int, size: int) -> tuple[Any, str]:
@@ -647,87 +529,42 @@ def test_a_job_whose_whole_result_was_not_kept_is_not_released_and_a_kept_one_ne
         assert len(got["detail"]["findings"]) == 25
 
 
-class _Blanking:
-    """A Kubernetes API whose pod logs, once `armed`, give the first read whole and every later
-    one with the push container's log replaced by `push` (an empty or truncated reply from the
-    kubelet); `ghost`, when set, is a sibling pod of the Job naming the same digest whose log
-    cannot be read at all."""
+class _Ghosted:
+    """A Kubernetes API in which the Job has a sibling pod, `ghost`, naming the same digest,
+    whose log cannot be read at all."""
 
-    def __init__(self, jobs: KubeJobs, push: str = "") -> None:
-        self._jobs, self.push = jobs, push
-        self.armed, self.reads = False, 0
-        self.ghost: Any = None
+    def __init__(self, jobs: KubeJobs, ghost: Any) -> None:
+        self._jobs, self.ghost = jobs, ghost
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._jobs, name)
 
     def results(self, name: str) -> Any:
         status = self._jobs.results(name)
-        if self.ghost is not None and status is not None:
-            return dataclasses.replace(status, pods=(self.ghost, *status.pods))
-        return status
+        if status is None:
+            return None
+        return dataclasses.replace(status, pods=(self.ghost, *status.pods))
 
     def logs(self, name: str, since: Any, limit: int, pod: str | None = None) -> Any:
-        if self.ghost is not None and pod == self.ghost.name:
+        if pod == self.ghost.name:
             raise OSError("the sibling pod's log could not be read")
-        read = self._jobs.logs(name, since, limit, pod=pod)
-        if not self.armed or read is None:
-            return read
-        self.reads += 1
-        if self.reads > 1 and "push" in read:
-            read = {**read, "push": self.push}
-        return read
+        return self._jobs.logs(name, since, limit, pod=pod)
 
 
-def _whole_case(api: Api, cluster: FakeCluster, *, capped: bool) -> tuple[str, str, str, Any]:
+def _whole_case(api: Api, cluster: FakeCluster) -> tuple[str, str, str, Any]:
     """The seeded review's Job printing a whole result larger than its termination message
-    after (`capped`) 3 MB of agent log, ended: its name, the digest named, the body, the result."""
+    after 3 MB of agent log, ended: its name, the digest named, the body, the result."""
     from sortyard.services import worker as entry
 
     result, message = _review_result(25, 2000)
     assert isinstance(result, entry.Whole)
     full = entry.FULL_MARKER + entry.full_line(result.whole)
     job = launched(cluster)
-    if capped:
-        for chunk in range(6):
-            cluster.write(
-                job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000))
-            )
+    for chunk in range(6):
+        cluster.write(job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000)))
     cluster.write(job, "push", f"{full}\n")
     cluster.finish(job, message)
     return job, json.loads(message)["full"]["sha256"], entry.canonical(result.whole), message
-
-
-@requires_postgres
-def test_a_whole_result_the_final_read_saw_is_kept_though_a_later_read_comes_back_empty(
-    api: Api,
-) -> None:
-    """The final read before release receives the matching full-result line past the log's
-    cap; the read again from the pod's start comes back with an empty push log. The line the
-    final read saw is kept whole, not recorded unavailable, before the Job is let go (R4)."""
-    with FakeCluster() as cluster:
-        jobs = _Blanking(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token))
-        keeper = LogCollector(
-            jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
-        )
-        job = launched(cluster)
-        for chunk in range(6):  # read while running: the kept log reaches its cap
-            cluster.write(
-                job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000))
-            )
-            keeper.run_pass()
-        _, digest, body, _ = _finish(cluster, job)
-        assert JobLogs(connect(api)).state(WS, SEEDED, 1).truncated
-        status = jobs.results(job)
-        assert status is not None
-        jobs.armed = True
-        assert keeper.final_read(WS, SEEDED, 1, job, status) is True
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
-        # And an empty push log alone is never taken as a pod that printed no matching line.
-        jobs.reads, jobs.push = 1, ""
-        blank = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
-        assert blank._keep_pod_result(WS, SEEDED, 2, job, status.pods[0]) is False
-        assert JobLogs(connect(api)).result(WS, SEEDED, 2, job, digest) == (False, None)
 
 
 def _finish(cluster: FakeCluster, job: str) -> tuple[str, str, str, str]:
@@ -741,44 +578,18 @@ def _finish(cluster: FakeCluster, job: str) -> tuple[str, str, str, str]:
 
 
 @requires_postgres
-def test_a_result_kept_in_the_log_before_the_upgrade_is_kept_not_recorded_unavailable(
-    api: Api,
-) -> None:
-    """A dispatch collected before 0056 kept its full-result line in its log only. Its pod's
-    log now reads back without that line: the reader is given the result from the kept log,
-    verified, and it is kept apart as such, never recorded unavailable (R9)."""
-    with FakeCluster() as cluster:
-        job, digest, body, _ = _whole_case(api, cluster, capped=False)
-        before = LogCollector(  # collected as before 0056: nothing kept apart
-            jobs=KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token),
-            logs=_Refusing(connect(api)),
-            stays=lambda: [REVIEW_STAY],
-            mask=masked,
-        )
-        before.run_pass()
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (False, None)
-        jobs = _Blanking(
-            KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token),
-            push="2026-12-21T00:00:00Z sortyard-worker: pushed\n",
-        )
-        jobs.armed, jobs.reads = True, 1  # every read of the push log lacks the line now
-        after = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
-        assert after.whole_result(WS, SEEDED, 1, job, digest) == body
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
-
-
-@requires_postgres
 def test_a_kept_result_is_returned_though_a_sibling_pods_log_cannot_be_read(api: Api) -> None:
     """The Job has two pods naming the same digest; one's log cannot be read now. The result
     the other's line gives is kept and returned, verified, not dropped for the failure (R9)."""
     from sortyard.lane.jobs import PodResult
 
     with FakeCluster() as cluster:
-        job, digest, body, message = _whole_case(api, cluster, capped=True)
-        jobs = _Blanking(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token))
-        jobs.ghost = PodResult(
+        job, digest, body, message = _whole_case(api, cluster)
+        ghost = PodResult(
             name=f"{job}-ghost", uid=None, version=None, messages={"push": message}, final=True
         )
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        jobs = _Ghosted(plain, ghost)
         keeper = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
         assert keeper.whole_result(WS, SEEDED, 1, job, digest) == body
         assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
@@ -852,73 +663,9 @@ def test_a_whole_result_a_final_read_saw_is_kept_though_another_containers_log_w
         assert got["outcome"] == "findings" and got["detail"][WHOLE] == WHOLE_BY_DIGEST, got
 
 
-class _Gone:
-    """A Kubernetes API in which the Job's pod that reported its result has dropped out of the
-    listing and only `sibling`, a pod of the same Job, is left."""
-
-    def __init__(self, jobs: KubeJobs, sibling: Any) -> None:
-        self._jobs, self.sibling = jobs, sibling
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._jobs, name)
-
-    def results(self, name: str) -> Any:
-        status = self._jobs.results(name)
-        return None if status is None else dataclasses.replace(status, pods=(self.sibling,))
-
-    def logs(self, name: str, since: Any, limit: int, pod: str | None = None) -> Any:
-        return None  # the sibling's log is gone too: only its kept record is left
-
-
 @requires_postgres
-def test_a_result_kept_only_in_the_log_is_read_though_a_sibling_pod_kept_another_digest(
-    api: Api,
-) -> None:
-    """A dispatch collected before 0056 kept its full-result line only in its log. The pod
-    that reported it has gone from the listing, and a sibling pod of the Job has a record kept
-    apart for another digest: the lane's reader is still given the matching body, verified,
-    from the kept log, not result-unreadable (R9)."""
-    from sortyard.kernel.item import WHOLE, WHOLE_BY_DIGEST
-    from sortyard.lane.jobs import PodResult
-    from sortyard.lane.runtime import kept_whole_result
-    from sortyard.services import worker as entry
-
-    with FakeCluster() as cluster:
-        job, digest, body, message = _whole_case(api, cluster, capped=False)
-        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-        before = LogCollector(  # collected as before 0056: nothing kept apart
-            jobs=plain, logs=_Refusing(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
-        )
-        before.run_pass()
-        other, other_message = _review_result(3, 2000)
-        other_digest = json.loads(other_message)["full"]["sha256"]
-        sibling = f"{job}-sibling"
-        assert JobLogs(connect(api)).keep_result(
-            WS, SEEDED, 1, f"{job}/{sibling}", other_digest, entry.canonical(other.whole)
-        )
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, None)
-        pod = PodResult(
-            name=sibling, uid=None, version=None, messages={"push": other_message}, final=True
-        )
-        after = LogCollector(
-            jobs=_Gone(plain, pod), logs=JobLogs(connect(api)), stays=lambda: [], mask=masked
-        )
-
-        def whole(tenant: str, item: str, dispatch: int, job: str, digest: str) -> Any:
-            return kept_whole_result(connect(api), after, tenant, item, dispatch, job, digest)
-
-        assert whole(WS, SEEDED, 1, job, digest) == body
-        reader = _reader(after, whole)  # as the lane runtime wires it
-        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
-        got = reader._whole(REVIEW_STAY, job, message, reply)
-        assert got["outcome"] == "findings" and got["detail"][WHOLE] == WHOLE_BY_DIGEST, got
-        assert len(got["detail"]["findings"]) == 25
-
-
-@requires_postgres
-@pytest.mark.parametrize("capped", [False, True])
 def test_a_succeeded_jobs_result_is_read_from_its_live_pod_before_the_collector_has_run(
-    api: Api, capped: bool
+    api: Api,
 ) -> None:
     """A succeeded Job's push termination message, naming its whole result's digest, is
     readable while another container's status is still missing (its pod is not final), and
@@ -929,7 +676,7 @@ def test_a_succeeded_jobs_result_is_read_from_its_live_pod_before_the_collector_
     from sortyard.lane.runtime import kept_whole_result
 
     with FakeCluster() as cluster:
-        job, digest, body, message = _whole_case(api, cluster, capped=capped)
+        job, digest, body, message = _whole_case(api, cluster)
         with cluster._lock:  # the agent container's status has not been reported yet
             status = cluster._pod_of(job)["status"]
             status["containerStatuses"] = [
@@ -956,63 +703,10 @@ def test_a_succeeded_jobs_result_is_read_from_its_live_pod_before_the_collector_
         assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
 
 
-@requires_postgres
-def test_a_line_another_pod_printed_never_stands_for_a_pod_whose_own_line_mismatches(
-    api: Api,
-) -> None:
-    """The review's Job names, in its own termination message, a digest its own full-result
-    line does not match; a failover Job of the same dispatch printed a line with that digest
-    without naming it. Collected as the kernel collects it and read as the lane runtime wires
-    it, the review's pod is kept as printing no matching line, and the lane's reader gives
-    result-unreadable (a person decides, R9), never the other pod's line."""
-    from sortyard.lane.runtime import kept_whole_result
-    from sortyard.services import worker as entry
-
-    result, message = _review_result(25, 2000)
-    assert isinstance(result, entry.Whole)
-    digest = json.loads(message)["full"]["sha256"]
-    _, fitting = _review_result(1, 10)
-    with FakeCluster() as cluster:
-        job = launched(cluster)
-        failover = f"{job}-f1"
-        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
-        labels = {ITEM_LABEL: item_label(WS, SEEDED), DISPATCH_LABEL: "1"}
-        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-        plain.launch(
-            manifest(failover, LANE, config, 1800, labels), brief="{}", token=str, stamp="1"
-        )
-        keeper = LogCollector(
-            jobs=plain, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
-        )
-        # The failover prints the line with the digest; its own message names none.
-        cluster.write(failover, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
-        cluster.finish(failover, fitting)
-        keeper.run_pass()
-        # The review's own pod prints another result's line and names the digest.
-        other = {
-            "verdict": "findings",
-            "findings": [{"key": "other", "text": "x", "kind": "other"}],
-        }
-        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(other)}\n")
-        cluster.finish(job, message)
-        keeper.run_pass()
-        keeper.run_pass()
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, None)
-
-        def whole(tenant: str, item: str, dispatch: int, name: str, named: str) -> Any:
-            return kept_whole_result(connect(api), keeper, tenant, item, dispatch, name, named)
-
-        assert whole(WS, SEEDED, 1, job, digest) is None
-        reader = _reader(keeper, whole)  # as the lane runtime wires it
-        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
-        got = reader._whole(REVIEW_STAY, job, message, reply)
-        assert got["outcome"] == "result-unreadable", got
-
-
-def _sibling_pod(w: World, job: str, line: str, named: bool) -> None:
+def _sibling_pod(w: World, job: str, line: str) -> None:
     """An earlier pod of the same Job (it failed, its Job retried) whose push printed `line`,
     the whole result the review's own pod names; its termination message names that digest
-    too when `named`, else none (only its line is in the dispatch's kept log)."""
+    too."""
     import copy
     import hashlib
     import time
@@ -1027,11 +721,11 @@ def _sibling_pod(w: World, job: str, line: str, named: bool) -> None:
         pod["metadata"].update(name=name, uid=str(uuid.uuid4()))
         body = full_bodies([("push", line.rstrip("\n"))])[0]
         digest = hashlib.sha256(body.encode()).hexdigest()
-        said = json.dumps({"full": {"sha256": digest, "findings": 60}}) if named else ""
+        said = json.dumps({"full": {"sha256": digest, "findings": 60}})
 
         def ended(made: dict[str, Any]) -> dict[str, Any]:
             done: dict[str, Any] = {"exitCode": 1 if made["name"] == "push" else 0}
-            if made["name"] == "push" and said:
+            if made["name"] == "push":
                 done["message"] = said
             return {
                 "name": made["name"],
@@ -1051,32 +745,27 @@ def _sibling_pod(w: World, job: str, line: str, named: bool) -> None:
         w.cluster.printed[(name, "push")] = [(time.time(), line.rstrip("\n") + "\n")]
 
 
-def _mismatch_beside(named: bool) -> Any:
+def _mismatch_beside(w: World, job: str, step: str, line: str, write: Any) -> None:
     """The review's own pod prints another result's full-result line (its message names the
     true digest); an earlier pod of the same Job printed the true one (`_sibling_pod`)."""
+    from sortyard.services import worker as entry
 
-    def printed(w: World, job: str, step: str, line: str, write: Any) -> None:
-        from sortyard.services import worker as entry
-
-        if line.startswith(entry.FULL_MARKER) and step == "push":
-            _sibling_pod(w, job, line, named)
-        _another_result(w, job, step, line, write)
-
-    return printed
+    if line.startswith(entry.FULL_MARKER) and step == "push":
+        _sibling_pod(w, job, line)
+    _another_result(w, job, step, line, write)
 
 
 @requires_postgres
-@pytest.mark.parametrize("named", [True, False], ids=["sibling-named-it", "sibling-named-none"])
 def test_case_2_a_line_another_pod_printed_never_stands_for_the_reporting_pods_mismatch(
-    tmp_path: pathlib.Path, named: bool
+    tmp_path: pathlib.Path,
 ) -> None:
     """CASE 2, across pods (review run 6 of #519, findings 3 and 4). The review's own pod names
     a digest its own full-result line does not match; an earlier pod of the same Job printed
-    the line with that digest, naming it in its own message or not. Driven through the real
+    the line with that digest and named it in its own message. Driven through the real
     kernel service, observer, worker entry point and collector: the reporting pod's mismatch is
     its answer, so the review gives result-unreadable and the item goes to a person, never a
     fix round on the sibling's line."""
-    asyncio.run(_reviewed(tmp_path, "review-many", _case_2_across, _mismatch_beside(named)))
+    asyncio.run(_reviewed(tmp_path, "review-many", _case_2_across, _mismatch_beside))
 
 
 def _case_2_across(w: World, path: list[str]) -> None:

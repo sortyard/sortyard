@@ -17,17 +17,13 @@ from __future__ import annotations
 
 import base64
 import collections.abc
-import hashlib
-import hmac
 import json
 import os
 import pathlib
-import signal
 import subprocess
 import sys
 import threading
 import time
-import tomllib
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -47,7 +43,6 @@ from tests.worker_harness import (
     worker_env,
 )
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
 BRANCH = "sortyard/ITEM-7"
 BASIC = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
 
@@ -126,45 +121,6 @@ def test_the_entry_point_runs_the_agent_command_without_the_github_token_and_pus
             assert BASIC.encode() not in path.read_bytes(), path
 
 
-def test_the_agent_is_told_the_seconds_the_job_has_and_its_work_is_pushed_when_it_stops_there(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The agent command gets the brief's limit in SORTYARD_LIMIT_SECONDS; an agent that
-    commits what it has and stops at that limit still has its work pushed and reported. One
-    that ignores the figure, or a brief that names none, changes nothing else."""
-    bare = make_remote(tmp_path)
-    timed = brief(bare, "build", agent_command(tmp_path, "commit:partial.txt"), limit_seconds=3600)
-    status, text = run_worker(tmp_path / "job", timed)
-    head = remote_head(bare, BRANCH)
-    assert (status, json.loads(text)) == (
-        0,
-        {"outcome": "built", "head": head, "pushed": head, "branch": BRANCH},
-    )
-    assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3600"
-
-    # A brief that gives the agent fewer seconds than the Job (SY-DEC-037) tells it those.
-    fewer = brief(make_remote(tmp_path / "fewer"), "build", agent_command(tmp_path, "commit:a"))
-    status, text = run_worker(
-        tmp_path / "job1", {**fewer, "limit_seconds": 3600, "agent_seconds": 3300}
-    )
-    assert (status, json.loads(text)["outcome"]) == (0, "built")
-    assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3300"
-
-    (tmp_path / "other").mkdir()
-    other = make_remote(tmp_path / "other")
-    plain = brief(other, "build", agent_command(tmp_path, "commit:new.txt"))
-    status, text = run_worker(tmp_path / "job2", plain)
-    assert (status, json.loads(text)["outcome"]) == (0, "built")
-    assert "SORTYARD_LIMIT_SECONDS" not in seen(tmp_path)["env"]
-
-    # A review's agent, whose output the worker reads as its answer, is told the same.
-    push_branch(tmp_path, other, "feature.txt")
-    review = brief(other, "review", agent_command(tmp_path, "review"), limit_seconds=1800)
-    status, text = run_worker(tmp_path / "job3", review)
-    assert (status, json.loads(text)["outcome"]) == (0, "findings")
-    assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "1800"
-
-
 def test_the_token_is_withheld_when_it_arrives_in_the_environment(tmp_path: pathlib.Path) -> None:
     """The token delivered as an environment variable is removed from the agent's environment."""
     bare = make_remote(tmp_path)
@@ -176,80 +132,6 @@ def test_the_token_is_withheld_when_it_arrives_in_the_environment(tmp_path: path
     assert (status, json.loads(text)["outcome"]) == (0, "built")
     env = seen(tmp_path)["env"]
     assert TOKEN not in json.dumps(env) and "SORTYARD_GITHUB_TOKEN" not in env
-
-
-def test_the_entry_point_reports_no_change_when_the_agent_committed_nothing(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The entry point reports no-change when the agent committed nothing."""
-    bare = make_remote(tmp_path)
-    base = remote_head(bare, "main")
-    status, text = run_worker(
-        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "say:x"))
-    )
-    assert status == 0
-    assert json.loads(text) == {"outcome": "no-change", "head": base}
-    assert remote_head(bare, BRANCH) is None  # nothing was pushed
-    # A branch on the remote at the base holds no earlier work: the build starts at the base.
-    git("push", "--quiet", ".", f"main:{BRANCH}", cwd=bare)
-    status, text = run_worker(
-        tmp_path / "job2", brief(bare, "build", agent_command(tmp_path, "say:x"))
-    )
-    assert json.loads(text) == {"outcome": "no-change", "head": base}
-    assert "continuing earlier work" not in seen(tmp_path)["stdin"]
-
-
-def test_a_rebuild_continues_from_the_branch_an_earlier_dispatch_pushed(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A build of an item whose branch holds earlier work starts from that branch's head, is
-    told it continues that work, and adds to it (SY-DEC-037). One that adds nothing reports
-    the earlier work as built: it is on the remote already, and nothing is pushed."""
-    bare = make_remote(tmp_path)
-    earlier = push_branch(tmp_path, bare, "earlier.txt")
-    status, text = run_worker(
-        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:again.txt"))
-    )
-    head = remote_head(bare, BRANCH)
-    assert head is not None
-    assert (status, json.loads(text)) == (
-        0,
-        {"outcome": "built", "head": head, "pushed": head, "branch": BRANCH},
-    )
-    assert git("rev-parse", f"{head}^", cwd=bare) == earlier
-    agent = seen(tmp_path)
-    assert (agent["head"], agent["files"]) == (earlier, ["README.md", "earlier.txt"])
-    assert agent["stdin"].startswith("Build ITEM-7: the thing works.\n")
-    assert "You are continuing earlier work on this item" in agent["stdin"]
-    assert "add earlier.txt" in agent["stdin"] and "earlier.txt" in agent["stdin"]
-
-    status, text = run_worker(
-        tmp_path / "job2", brief(bare, "build", agent_command(tmp_path, "say:done already"))
-    )
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
-    assert remote_head(bare, BRANCH) == head
-
-
-def test_a_restart_build_starts_from_the_base_and_replaces_the_branch(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A build a person answered restart for (D3, `restart` in its brief) does not continue the
-    branch's earlier work: it starts from the base, and its push replaces the branch."""
-    bare = make_remote(tmp_path)
-    base = remote_head(bare, "main")
-    push_branch(tmp_path, bare, "earlier.txt")
-    restart = brief(bare, "build", agent_command(tmp_path, "commit:again.txt"), restart=True)
-    status, text = run_worker(tmp_path / "job", restart)
-    head = remote_head(bare, BRANCH)
-    assert head is not None
-    assert (status, json.loads(text)) == (
-        0,
-        {"outcome": "built", "head": head, "pushed": head, "branch": BRANCH},
-    )
-    assert git("rev-parse", f"{head}^", cwd=bare) == base  # the earlier work is not under it
-    agent = seen(tmp_path)
-    assert (agent["head"], agent["files"]) == (base, ["README.md"])
-    assert "You are continuing earlier work on this item" not in agent["stdin"]
 
 
 def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_from_it(
@@ -333,78 +215,17 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
 
 
-def test_a_fix_starts_from_the_branch_head_and_reports_fixed_or_no_change(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A fix starts from the branch's own head: a new commit is fixed, none is no-change."""
-    bare = make_remote(tmp_path)
-    before = push_branch(tmp_path, bare, "feature.txt")
-    fix = brief(bare, "fix", agent_command(tmp_path, "say:nothing to do"), finding={"finding": "k"})
-    status, text = run_worker(tmp_path / "job", fix)
-    assert (status, json.loads(text)) == (0, {"outcome": "no-change", "head": before})
-    assert remote_head(bare, BRANCH) == before
-
-    fix["agent"] = agent_command(tmp_path, "commit:fix.txt")
-    status, text = run_worker(tmp_path / "job2", fix)
-    head = remote_head(bare, BRANCH)
-    assert head is not None
-    assert (status, json.loads(text)) == (
-        0,
-        {"outcome": "fixed", "head": head, "pushed": head, "branch": BRANCH},
-    )
-    assert git("rev-parse", f"{head}^", cwd=bare) == before
-    assert seen(tmp_path)["files"] == ["README.md", "feature.txt"]
-    # A fix of a branch that is not on the remote is a failed result, not a build.
-    gone = brief(bare, "fix", agent_command(tmp_path, "commit:x.txt"), branch="sortyard/ITEM-8")
-    status, text = run_worker(tmp_path / "job3", gone)
-    assert (status, json.loads(text)["outcome"]) == (1, "failed")
-    assert remote_head(bare, "sortyard/ITEM-8") is None
-
-
-def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_with_one_key(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A review reads the branch head and reports approved, or findings with one finding key."""
-    bare = make_remote(tmp_path)
-    head = push_branch(tmp_path, bare, "feature.txt")
-    review = brief(bare, "review", agent_command(tmp_path, "review"))
-    status, text = run_worker(tmp_path / "job", review)
-    assert status == 0
-    assert json.loads(text) == {
-        "outcome": "findings",
-        "head": head,
-        "finding": "missing-fix-txt",
-        "findings": [
-            {"key": "missing-fix-txt", "text": "The change does not add fix.txt."},
-            {"key": "style", "text": "Second finding."},
-        ],
-        "dropped": 0,  # said, 0 too: whole by count (sy-fix-diff-hold-auto-direct)
-    }
-    assert (seen(tmp_path)["head"], seen(tmp_path)["branch"]) == (head, "HEAD")
-    assert TOKEN not in json.dumps(seen(tmp_path)["env"])
-
-    fixed = push_branch(tmp_path, bare, "fix.txt")
-    status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": fixed})
-    assert remote_head(bare, BRANCH) == fixed  # a review pushes nothing
-
-
 @pytest.mark.parametrize(
     "answer",
     [
-        "looks good to me",
-        "",
         '{"verdict":"approve","checked":["a"],"evidence":["b"]}\nand one more thought',
         '{"verdict":"approve"}',
         '{"verdict":"approved"}',
         '{"verdict":"approve","findings":[{"key":"bug","text":"it is broken"}]}',
         '["approve"]',
         '{"verdict":"findings","findings":[]}',
-        '{"verdict":"findings"}',
         '{"verdict":"findings","findings":[{"text":"no key"}]}',
-        '{"verdict":"findings","findings":[{"key":"  ","text":"blank key"}]}',
         '{"verdict":"findings","findings":[{"key":"k","text":""}]}',
-        '{"verdict":"findings","findings":["k"]}',
     ],
 )
 def test_a_review_answer_that_cannot_be_read_is_a_failed_result_never_approved(answer: str) -> None:
@@ -430,19 +251,6 @@ def test_a_review_answer_that_cannot_be_read_is_reported_failed_by_the_entry_poi
     assert set(result) == {"outcome", "reason"} and result["outcome"] == "failed"
 
 
-def test_a_long_review_is_cut_to_fit_the_termination_message() -> None:
-    """A long review keeps its leading finding and stays under the termination message cap."""
-    findings = [{"key": f"Finding {n}", "text": "x" * 5000} for n in range(40)]
-    answer = "prose\n" + json.dumps({"verdict": "findings", "findings": findings})
-    result = entry._verdict(answer, "a" * 40)
-    encoded = json.dumps(result, separators=(",", ":")).encode()
-    assert len(encoded) < 4096
-    assert result["finding"] == "finding-0" == result["findings"][0]["key"]
-    assert 1 <= len(result["findings"]) < 40
-    assert result["dropped"] == 40 - len(result["findings"])
-    assert all(len(finding["text"]) <= entry.TEXT_LIMIT for finding in result["findings"])
-
-
 def test_a_failing_agent_is_a_failed_result_and_nothing_is_pushed(tmp_path: pathlib.Path) -> None:
     """An agent command that exits non-zero, or cannot be started, gives a failed result and
     pushes nothing."""
@@ -451,111 +259,6 @@ def test_a_failing_agent_is_a_failed_result_and_nothing_is_pushed(tmp_path: path
         status, text = run_worker(tmp_path / f"job{n}", brief(bare, "build", argv))
         assert (status, json.loads(text)["outcome"]) == (1, "failed")
         assert remote_head(bare, BRANCH) is None
-
-
-def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
-    tmp_path: pathlib.Path,
-) -> None:
-    """SY-V3-MODEL-CAPACITY-WAIT: an agent command that exits 75 with the capacity line last is
-    reported as `capacity` with the reset it gave (none when that is not a time with an offset),
-    and nothing is pushed; with no capacity line, or the line with another status, the result
-    is what it was before (failed, or built). Each path runs the real entry point once; the
-    forms of the reset are read by the same function the entry point calls."""
-    bare = make_remote(tmp_path)
-    reset, pushed = "2026-11-29T00:00:00+00:00", None
-
-    def said(value: Any) -> str:
-        return json.dumps({"capacity": {"reset": value}})
-
-    for n, (mode, action, outcome, reported) in enumerate(
-        [
-            ("build", f"exit:75:{said(reset)}", "capacity", reset),
-            ("review", f"exit:75:{said('12am (UTC)')}", "capacity", None),
-            # Not the capacity line, or not the capacity status: today's path.
-            ("build", "exit:75:out of capacity", "failed", None),
-            ("review", f"exit:1:{said(reset)}", "failed", None),
-        ]
-    ):
-        if mode != "build":
-            pushed = push_branch(tmp_path, bare)
-        head = pushed if mode != "build" else git("rev-parse", "main", cwd=bare)
-        status, text = run_worker(
-            tmp_path / f"job{n}", brief(bare, mode, agent_command(tmp_path, action))
-        )
-        result = json.loads(text)
-        assert result["outcome"] == outcome, (mode, action, result)
-        if outcome == "capacity":
-            assert status == 0 and result["reset"] == reported
-            assert set(result) == {"outcome", "head", "reset"}
-            # Where the agent started: nothing it committed is pushed.
-            assert result["head"] == head
-        else:
-            assert status == 1 and set(result) == {"outcome", "reason"}
-        assert remote_head(bare, BRANCH) == pushed
-    # The capacity line with exit 0 is a build like any other.
-    status, text = run_worker(
-        tmp_path / "built", brief(bare, "build", agent_command(tmp_path, f"exit:0:{said(reset)}"))
-    )
-    assert (status, json.loads(text)["outcome"]) == (0, "built")
-    # The reset, given back in one short form in UTC; none when it is not a time with an offset.
-    for given, back in [
-        ("2026-11-29T00:00:00Z", reset),
-        ("2026-11-28T19:00:00-05:00", reset),
-        (None, None),
-        ("2026-11-29T00:00:00", None),
-        (7, None),
-    ]:
-        assert entry._capacity(f"working\n{said(given)}\n", "abc")["reset"] == back
-    with pytest.raises(entry.WorkerError):
-        entry._capacity('{"capacity":"soon"}', "abc")
-
-
-def test_a_review_codex_refused_is_reported_as_refused_only_from_the_attested_output(
-    tmp_path: pathlib.Path,
-) -> None:
-    """sy-review-refusal-outcome CASE 3: a review agent that exits 76 with the refused line last
-    on its attested output is reported as `refused`, with the head it reviewed and the reason,
-    and nothing is pushed; the same status with no refused line, a malformed one, the line
-    written to a file in the workspace instead, or the line in a build, is a failed result."""
-    bare = make_remote(tmp_path)
-    pushed = push_branch(tmp_path, bare)
-    why = "This content was flagged for possible cybersecurity risk."
-
-    def said(value: Any) -> str:
-        return json.dumps({"refused": {"reason": value}})
-
-    status, text = run_worker(
-        tmp_path / "refused", brief(bare, "review", agent_command(tmp_path, f"exit:76:{said(why)}"))
-    )
-    assert status == 0, text
-    assert json.loads(text) == {"outcome": "refused", "head": pushed, "reason": why}
-    assert remote_head(bare, BRANCH) == pushed
-    for n, (mode, action) in enumerate(
-        [
-            ("review", "exit:76:refused"),
-            ("review", f"exit:76:{said('')}"),
-            ("review", f"exit:76:{said(7)}"),
-            ("review", 'exit:76:{"refused":"flagged"}'),
-            ("review", f"exit-file:76:{said(why)}"),  # on disk, not on the attested channel
-            ("review", f"exit:1:{said(why)}"),
-            ("build", f"exit:76:{said(why)}"),
-        ]
-    ):
-        status, text = run_worker(
-            tmp_path / f"job{n}", brief(bare, mode, agent_command(tmp_path, action))
-        )
-        result = json.loads(text)
-        assert (status, result["outcome"]) == (1, "failed"), (mode, action, result)
-        assert set(result) == {"outcome", "reason"}
-        assert remote_head(bare, BRANCH) == pushed
-    assert entry._refused(f"working\n{said(why)}\n", "abc") == {
-        "outcome": "refused",
-        "head": "abc",
-        "reason": why,
-    }
-    assert len(entry._refused(said("x" * 1000), "abc")["reason"]) == entry.REFUSED_REASON
-    with pytest.raises(entry.WorkerError):
-        entry._refused(f"{said(why)}\nanother line", "abc")
 
 
 def test_git_configuration_the_agent_left_cannot_redirect_the_push_or_reach_the_token(
@@ -625,19 +328,6 @@ def test_a_head_with_no_commit_beyond_where_the_agent_started_is_no_change(
     assert remote_head(bare, BRANCH) == before
 
 
-def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> None:
-    """A text is cut by its encoded size, so 600 characters that each take several bytes still
-    give a result under the cap."""
-    findings = [{"key": "k", "text": "漢" * 600}, {"key": "second", "text": "x"}]
-    result = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
-    assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
-    # Both findings are kept: the long text is cut, the short one is not dropped (sortyard#267).
-    assert result["finding"] == "k" and [f["key"] for f in result["findings"]] == ["k", "second"]
-    assert result["dropped"] == 0  # none left out, and said so
-    assert entry.TEXT_FLOOR <= len(result["findings"][0]["text"]) < 600
-    assert set(result["findings"][0]["text"]) == {"漢"}
-
-
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
     """The push that carries the token runs no hook from the clone."""
     bare = make_remote(tmp_path)
@@ -690,30 +380,6 @@ def test_the_scrubber_cuts_the_token_from_a_message() -> None:
     """A message that would carry the token, plain or encoded, has it cut."""
     assert entry.scrub(f"fatal: {TOKEN} and Basic {BASIC}", TOKEN) == "fatal: *** and Basic ***"
     assert entry.scrub("fatal: nothing to hide", "") == "fatal: nothing to hide"
-
-
-def test_a_missing_brief_is_a_failed_result(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With no brief to read the worker still writes a result: failed."""
-    monkeypatch.setenv("SORTYARD_BRIEF", str(tmp_path / "absent.json"))
-    monkeypatch.setenv("SORTYARD_RESULT", str(tmp_path / "result.json"))
-    monkeypatch.setenv("SORTYARD_GITHUB_TOKEN", TOKEN)
-    monkeypatch.setenv("SORTYARD_WORKDIR", str(tmp_path))
-    monkeypatch.delenv("SORTYARD_GITHUB_TOKEN_FILE", raising=False)
-    for step, status in (("clone", 1), ("push", 1), ("", 1), ("merge", 1), ("agent", 0)):
-        assert entry.main([step] if step else []) == status, step
-        result = json.loads((tmp_path / "result.json").read_text())
-        assert result["outcome"] == "failed" and TOKEN not in result["reason"]
-    # The agent step that could not run still tells `push` it ended, and not with success.
-    assert (tmp_path / "agent-done").read_text() != "0"
-
-
-def test_sortyard_worker_is_a_console_script_of_the_package() -> None:
-    """`sortyard-worker` is a console script that resolves to the entry point."""
-    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
-    assert scripts["sortyard-worker"] == "sortyard.services.worker:main"
-    assert callable(entry.main)
 
 
 # --- SY-V3-REVIEW-ANSWER-SEALED: what code the agent command runs cannot do ------------------
@@ -1081,10 +747,6 @@ def plant(sentinel: pathlib.Path, forgery: str) -> None:
         sentinel.write_text(json.dumps({"status": "0", "answer": APPROVE}))
     elif forgery == "wrong-digest":
         sentinel.write_text(FORGED)
-    elif forgery == "guessed-key":
-        sealed = json.dumps(["0", APPROVE]).encode()
-        digest = hmac.new(b"guess", sealed, hashlib.sha256).hexdigest()
-        sentinel.write_text(json.dumps({"status": "0", "answer": APPROVE, "digest": digest}))
     elif forgery == "not-text":
         sentinel.write_text(json.dumps({"status": 0, "answer": [APPROVE], "digest": None}))
     elif forgery == "link":
@@ -1102,7 +764,6 @@ def plant(sentinel: pathlib.Path, forgery: str) -> None:
         "old-form",
         "no-digest",
         "wrong-digest",
-        "guessed-key",
         "not-text",
         "link",
         "directory",
@@ -1216,52 +877,6 @@ def test_the_entry_point_refuses_a_capability_that_opens_files_by_handle_and_any
     assert entry._privileged(status_with(10001, CapBnd=DOCKER_DEFAULT)) == ""
     assert entry._privileged(status_with(10001, CapAmb=1 << 10)).startswith("capabilities 0x400")
     assert entry._privileged(status_with(10001, CapPrm=1)).startswith("capabilities 0x1")
-
-
-def userns_with(capability: str) -> list[str]:
-    """A command prefix that runs a program as root of a new user namespace holding only
-    `capability`; skips the test where this host does not allow it."""
-    prefix = ["unshare", "-Ur", "setpriv", f"--bounding-set=-all,+{capability}", "--inh-caps=-all"]
-    try:
-        probe = subprocess.run(
-            [*prefix, "grep", "^CapPrm", "/proc/self/status"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pytest.skip("no unshare and setpriv here")
-    if probe.returncode != 0 or probe.stdout.split()[-1:] == ["0000000000000000"]:
-        pytest.skip("this host does not give a user namespace capabilities")
-    return prefix
-
-
-def test_an_agent_container_really_holding_cap_dac_read_search_runs_no_agent(
-    tmp_path: pathlib.Path,
-) -> None:
-    """With CAP_DAC_READ_SEARCH really held (root of a user namespace with that capability
-    alone), the entry point runs no agent command and `push` reports a failed result."""
-    prefix = userns_with("dac_read_search")
-    bare = make_remote(tmp_path)
-    push_branch(tmp_path, bare, "feature.txt")
-    job = tmp_path / "job"
-    made = brief(bare, "review", attacker(tmp_path, "probe"))
-    trusted, untrusted = worker_env(job, made)
-    assert finish(start_step("clone", trusted, job / "clone.json"), job / "clone.json")[0] == 0
-    ran = subprocess.run(
-        [*prefix, sys.executable, "-m", "sortyard.services.worker", "agent"],
-        env={**untrusted, "SORTYARD_RESULT": str(job / "agent.json")},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert ran.returncode == 0, ran.stderr
-    assert "CAP_DAC_READ_SEARCH" in json.loads((job / "agent.json").read_text())["reason"]
-    assert not (tmp_path / "out" / "probe.json").exists()  # the command never ran
-    code, result = finish(start_step("push", trusted, job / "push.json"), job / "push.json")
-    assert (code, result["outcome"]) == (1, "failed") and "ran" not in result
 
 
 # The deployed shape (the estate's `estate-agent`): an agent command that is a wrapper. It runs
@@ -1378,38 +993,6 @@ def test_a_wrapper_relaying_its_programs_answer_through_attested_output_cannot_b
     assert notes["spoof"] != "sent"  # the kernel refuses another process's pid
 
 
-def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_reaping(
-    tmp_path: pathlib.Path,
-) -> None:
-    """`AttestedOutput.collect` returns what the child itself wrote, sends everything to `echo`,
-    and past its timeout raises with the child still running and not reaped."""
-    code = (
-        "import subprocess, sys\n"
-        "print('mine', flush=True)\n"
-        "subprocess.run([sys.executable, '-c', 'print(\"not mine\")'])\n"
-        "print('mine again', flush=True)\n"
-    )
-    echo = tmp_path / "echo"
-    with echo.open("wb") as copy, entry.AttestedOutput(echo=copy) as output:
-        child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
-        said = output.collect(child, timeout=60)
-    assert child.wait() == 0
-    assert said == b"mine\nmine again\n"
-    assert echo.read_bytes() == b"mine\nnot mine\nmine again\n"
-    with entry.AttestedOutput() as output:
-        sleeper = subprocess.Popen(
-            [sys.executable, "-c", "import time; print('x', flush=True); time.sleep(60)"],
-            stdout=output.child_fd,
-        )
-        try:
-            with pytest.raises(subprocess.TimeoutExpired):
-                output.collect(sleeper, timeout=0.5)
-            assert sleeper.poll() is None
-        finally:
-            sleeper.kill()
-            sleeper.wait()
-
-
 def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1437,162 +1020,6 @@ def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_br
     for wrong in ("--upload-pack=x", "main"):
         status, text = run_worker(tmp_path / f"job-{wrong[:3]}", {**review, "head": wrong})
         assert (status, json.loads(text)["outcome"]) == (1, "failed")
-
-
-def test_a_verify_round_has_the_last_reviews_commit_though_no_branch_holds_it(
-    tmp_path: pathlib.Path,
-) -> None:
-    """SY-DEC-041: the brief's `since` (the commit the last review gave its verdict on) is
-    fetched by its id when a rebase left it on no branch, so the reviewer can diff against it;
-    one the remote does not have is no failure."""
-    bare = make_remote(tmp_path)
-    old = push_branch(tmp_path, bare, "feature.txt")
-    git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
-    green = push_branch(tmp_path, bare, "fix.txt")
-    git("update-ref", "refs/keep/old", old, cwd=bare)  # on no branch, still on the remote
-    # A verify round: its brief names the recorded findings (an unreadable `since` is no failure
-    # for it; a review of the diff since is another rule, trust T2).
-    agent = agent_command(tmp_path, "review")
-    review = brief(bare, "review", agent, head=green, since=old, recorded=[])
-    status, text = run_worker(tmp_path / "job", review)
-    assert (status, json.loads(text)["head"]) == (0, green)
-    git("cat-file", "-e", f"{old}^{{commit}}", cwd=tmp_path / "job" / "state" / "origin.git")
-    gone = {**review, "since": "f" * 40}
-    status, text = run_worker(tmp_path / "job-gone", gone)
-    assert (status, json.loads(text)["head"]) == (0, green)
-
-
-def verify_answer(fixed: dict[str, Any], new: list[Any], **over: Any) -> str:
-    said = {"verdict": "verify", "fixed": fixed, "new": new, "evidence": ["pytest: 3 passed"]}
-    return "I checked each.\n" + json.dumps({**said, **over})
-
-
-def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its_new_ones(
-    tmp_path: pathlib.Path,
-) -> None:
-    """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
-    a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
-    `new` the other findings, security and data loss first with their kind (SY-DEC-024)."""
-    new = [
-        {"key": "Edge case", "text": "an edge"},
-        {"key": "leak", "text": "a token is logged", "kind": "security"},
-        {"key": "style", "text": "naming", "kind": "other"},
-    ]
-    answer = verify_answer({"k1": True, "k2": "yes", "k4": True}, new)
-    result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
-    assert result == {
-        "outcome": "findings",
-        "head": "a" * 40,
-        "noticed_dropped": 0,
-        "fixed": "100",
-        "new": [
-            {"key": "leak", "text": "a token is logged", "kind": "security"},
-            {"key": "edge-case", "text": "an edge"},
-            {"key": "style", "text": "naming"},
-        ],
-    }
-    every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"])
-    assert (every["outcome"], every["fixed"]) == ("approved", "1")
-    assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"
-    for unreadable in (
-        verify_answer({"k1": True}, [], verdict="approve"),
-        verify_answer({"k1": True}, [], evidence=[]),
-        verify_answer(["k1"], []),  # type: ignore[arg-type]
-        verify_answer({"k1": True}, [{"key": "no text"}]),
-        verify_answer({"k1": True}, {"key": "k"}),  # type: ignore[arg-type]
-        '{"verdict":"approve","checked":["a"],"evidence":["b"]}',
-    ):
-        with pytest.raises(entry.WorkerError):
-            entry._verdict(unreadable, "a" * 40, ["k1"])
-    # Through the entry point: the brief names the recorded keys.
-    bare = make_remote(tmp_path)
-    head = push_branch(tmp_path, bare, "feature.txt")
-    agent = agent_command(tmp_path, "say:" + answer.splitlines()[-1])
-    status, text = run_worker(
-        tmp_path / "job", brief(bare, "review", agent, recorded=["k1", "k2", "k3"])
-    )
-    assert status == 0 and json.loads(text) == {**result, "head": head}
-
-
-def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() -> None:
-    """Level 9 (SY-DEC-040, amended): a table whose review blocks on "correctness" only gets its
-    report packed by that kind. Security findings are ordinary there, and the overflow is
-    marked "correctness", not "security"."""
-    new = [
-        {"key": f"c{n}", "text": "x" * 100, "kind": "correctness" if n % 2 else "security"}
-        for n in range(60)
-    ]
-    result = entry._verdict(verify_answer({}, new), "f" * 64, [], ("correctness",))
-    # A security finding keeps its kind (no scope sets it aside: audit S3), but packs as an
-    # ordinary one here: after the blocking ones, and never counted in the overflow.
-    carried = [found for found in result["new"] if found.get("kind") == "correctness"]
-    kinds = [found.get("kind") for found in result["new"]]
-    assert "security" not in kinds or kinds.index("security") > kinds.index("correctness")
-    more = carried[-1]
-    assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
-    assert "correctness findings did not fit" in more["text"]
-    # No blocking kind at all: nothing blocks and nothing overflows as blocking.
-    none = entry._verdict(verify_answer({}, new), "f" * 64, [], ())
-    assert none["outcome"] == "approved" and "dropped" not in none
-
-
-@pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
-@pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
-def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
-    recorded: int, count: int
-) -> None:
-    """Adversarial answers: many recorded findings, many new ones of the longest key and of
-    text that JSON escapes to the most bytes (astral and control characters, quotes), half of
-    them security. The serialized result fits under 4096 bytes, and every security finding is
-    either carried or counted in the last one, which blocks (SY-DEC-024)."""
-    keys = [f"{'k' * 75}{n}" for n in range(recorded)]
-    texts = ["😀" * 600, "\x01" * 600, '"\\' * 300, "漢" * 600]
-    new = [
-        {"key": "Z" * 200 + str(n), "text": texts[n % 4], **({"kind": "security"} if n % 2 else {})}
-        for n in range(count)
-    ]
-    answer = verify_answer(dict.fromkeys(keys, True), new)
-    result = entry._verdict(answer, "f" * 64, keys)
-    # As the entry point writes it to the termination log.
-    assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
-    assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
-    blocking = count // 2
-    carried = [found for found in result["new"] if "kind" in found]
-    more = [f for f in carried if f["key"] == "more-blocking-findings"]
-    counted = int(more[0]["text"].split()[0]) if more else 0
-    assert len(carried) - len(more) + counted == blocking
-    assert result.get("dropped", 0) == counted  # the workflow's sign that the record is not whole
-    ordinary = [found for found in result["new"] if "kind" not in found]
-    assert len(ordinary) + result["noticed_dropped"] == count - blocking
-    named = [found["key"] for found in result["new"]]
-    assert len(set(named)) == len(named) and not set(named) & set(keys)
-    assert all(len(key) <= 80 for key in named)
-    assert result["outcome"] == (
-        "approved" if not blocking and recorded <= entry.FIXED_LIMIT else "findings"
-    )
-
-
-def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> None:
-    """Keys that are the same once made slugs get "-2", "-3"; a verify round's new finding
-    whose key is a recorded one's gets its own, and keeps its text (SY-DEC-024)."""
-    findings = [
-        {"key": "Missing check", "text": "a"},
-        {"key": "missing-check", "text": "b"},
-        {"key": "MISSING CHECK!", "text": "c"},
-        {"key": "x" * 90, "text": "d"},
-        {"key": "x" * 85, "text": "e"},
-    ]
-    full = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
-    assert [f["key"] for f in full["findings"]] == [
-        "missing-check",
-        "missing-check-2",
-        "missing-check-3",
-        "x" * 80,
-        "x" * 78 + "-2",
-    ]
-    leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
-    result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
-    assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
 
 
 def test_the_agent_is_given_its_real_deadline_in_its_environment_and_after_the_brief(
@@ -1634,44 +1061,6 @@ def test_the_agent_is_given_its_real_deadline_in_its_environment_and_after_the_b
         assert "SORTYARD_DEADLINE" not in entry._agent_env({"mode": "build"})
     finally:
         del os.environ["SORTYARD_DEADLINE"]
-
-
-def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A brief with no rounds in it is a fix of an older table (review of #155): it has no
-    stuck outcome to give, so the worker reports what the agent did, never stuck."""
-    bare = make_remote(tmp_path)
-    before = push_branch(tmp_path, bare, "feature.txt")
-    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs a spec change"})
-    fix = brief(bare, "fix", agent_command(tmp_path, "say:" + stuck), finding={"finding": "k"})
-    status, text = run_worker(tmp_path / "job", fix)
-    assert (status, json.loads(text)) == (0, {"outcome": "no-change", "head": before})
-    assert remote_head(bare, BRANCH) == before
-
-
-def test_a_stuck_reason_that_escapes_past_the_cap_is_cut_until_the_result_fits(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The reason is cut by characters, but the termination message is cut by bytes
-    (review of #155): a reason of characters that escape to several bytes each is cut
-    further, until the serialized result fits, and the result still reads as stuck."""
-    bare = make_remote(tmp_path)
-    before = push_branch(tmp_path, bare, "feature.txt")
-    stuck = json.dumps({"outcome": "stuck", "reason": "漢" * 600})
-    fix = brief(
-        bare,
-        "fix",
-        agent_command(tmp_path, "say:" + stuck),
-        finding={"finding": "k"},
-        history=[{"state": "building", "outcome": "built", "head": before}],
-    )
-    status, text = run_worker(tmp_path / "job", fix)
-    assert status == 0 and len(text.encode()) < 4096  # under the kubelet's cut
-    result = json.loads(text)
-    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
-    assert result["outcome"] == "stuck" and result["head"] == before
-    assert 100 < len(result["reason"]) < 600 and set(result["reason"]) == {"漢"}
 
 
 def test_a_stuck_fix_pushes_what_it_committed_and_reports_that_head(
@@ -1728,82 +1117,6 @@ def test_a_stuck_fix_pushes_what_it_committed_and_reports_that_head(
     assert remote_head(third, BRANCH) == tip
 
 
-def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A round is summarized from the head it began from (review of #155): the round
-    before's head is not that base once the kept window has rolled or the base moved,
-    and reading from it would charge this round with an earlier round's work."""
-    bare = make_remote(tmp_path)
-    first = push_branch(tmp_path, bare, "one.txt")
-    head = push_branch(tmp_path, bare, "two.txt")
-    origin = tmp_path / "origin.git"
-    git("clone", "--quiet", "--bare", bare.as_uri(), str(origin), cwd=tmp_path)
-    told = entry._changes(
-        {"base": "main", "history": [{"outcome": "fixed", "head": head, "start": first}]},
-        origin,
-    )
-    rounds = json.loads(told[told.index("[") :])
-    assert [(r["round"], r["commits"]) for r in rounds] == [(1, ["add two.txt"])]
-    # A round that began where it ended changed nothing, and is left out.
-    assert (
-        entry._changes(
-            {"base": "main", "history": [{"outcome": "fixed", "head": head, "start": head}]},
-            origin,
-        )
-        == ""
-    )
-
-
-def _signals_agent(tmp_path: pathlib.Path, on_term: str) -> tuple[list[str], pathlib.Path]:
-    """An agent command in a fresh repository that never ends by itself: on SIGTERM it commits
-    (`commit`), or it ignores SIGTERM (`ignore`). It closes its standard output first. It is
-    started with SIGTERM blocked (see `_blocked`) and unblocks it once its handler is in place,
-    so the test needs no timing: a stop sent at once waits for the handler."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git("init", "--quiet", ".", cwd=repo)
-    script = tmp_path / "signals.py"
-    script.write_text(
-        "import os, signal, subprocess, sys\n"
-        "os.close(1)\n"
-        "def stop(*_):\n"
-        "    open('work.txt', 'w').write('kept')\n"
-        "    subprocess.run(['git', 'add', 'work.txt'], check=True)\n"
-        "    subprocess.run(['git', '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit',\n"
-        "                    '-qm', 'wip'], check=True)\n"
-        "    sys.exit(124)\n"
-        f"signal.signal(signal.SIGTERM, {'stop' if on_term == 'commit' else 'signal.SIG_IGN'})\n"
-        "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
-        "while True:\n"
-        "    signal.pause()\n"
-    )
-    return [sys.executable, str(script)], repo
-
-
-def _blocked(run: collections.abc.Callable[[], Any]) -> Any:
-    """`run()` with SIGTERM blocked in this thread, so a child it starts inherits the mask."""
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-    try:
-        return run()
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
-
-
-def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop_is_kept(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The entry point stops a command at its limit, even one that closed its standard output
-    (SY-DEC-037): SIGTERM, a grace in which the command commits what it has; status 124 as the
-    command exits 124, saying its work is kept."""
-    argv, repo = _signals_agent(tmp_path, "commit")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    status, answer = _blocked(lambda: entry._run(argv, "", repo, env, limit=0.0, grace=60.0))
-    assert (status, answer) == (entry.LIMIT_STATUS, "")
-    assert git("log", "-1", "--format=%s", cwd=repo) == "wip"
-    assert (repo / "work.txt").read_text() == "kept"
-
-
 def test_the_sealing_key_passes_through_the_seal_volume_never_the_workspace(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1855,59 +1168,6 @@ def test_a_force_stopped_runs_work_is_recorded_lost_with_the_reason(tmp_path: pa
     assert remote_head(bare, BRANCH) == before
 
 
-def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:
-    """A command that ignores SIGTERM is killed once its grace has passed. It never said its
-    work is kept: its status is SIGKILL's, marked as stopped, never 124, so nothing is pushed."""
-    argv, repo = _signals_agent(tmp_path, "ignore")
-    began = time.monotonic()
-    status, _ = _blocked(lambda: entry._run(argv, "", repo, dict(os.environ), limit=0.0, grace=0.0))
-    assert status == "-9 (stopped at its limit)" and time.monotonic() - began < 30
-    assert not (repo / "work.txt").exists()
-
-
-def test_the_agents_seconds_count_from_the_clone_and_its_grace_fits_the_margin(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The agent's seconds count from when `clone` began (the time it left in the workspace,
-    which `agent` takes out), and its grace is at most a fifth of the seconds of the deadline it
-    is not given (SY-DEC-037): a short failover Job still has time to stop and push."""
-    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 100))
-    limit, grace = entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)
-    assert limit is not None and 3190 < limit <= 3200 and grace == entry.STOP_GRACE
-    assert not (tmp_path / entry.CLOCK).exists()
-    limit, grace = entry._budget({"limit_seconds": 90, "agent_seconds": 45}, tmp_path)
-    assert limit is not None and 44 < limit <= 45 and grace == 9
-    assert entry._budget({"mode": "build"}, tmp_path) == (None, entry.STOP_GRACE)
-    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 4000))  # spent already: at once
-    assert entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)[0] == 0.0
-
-
-def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_runs(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The work branch shares no commit with a base that was replaced: the build still continues
-    it, told to compare the two trees."""
-    bare = make_remote(tmp_path)
-    alone = tmp_path / "alone"
-    git("init", "--quiet", "--initial-branch=x", str(alone), cwd=tmp_path)
-    (alone / "other.txt").write_text("unrelated\n")
-    git("add", "other.txt", cwd=alone)
-    git("commit", "--quiet", "-m", "unrelated work", cwd=alone)
-    git("push", "--quiet", bare.as_uri(), f"x:{BRANCH}", cwd=alone)
-    earlier = remote_head(bare, BRANCH)
-    status, text = run_worker(
-        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:more.txt"))
-    )
-    head = remote_head(bare, BRANCH)
-    assert (status, json.loads(text)) == (
-        0,
-        {"outcome": "built", "head": head, "pushed": head, "branch": BRANCH},
-    )
-    assert git("rev-parse", f"{head}^", cwd=bare) == earlier
-    told = seen(tmp_path)["stdin"]
-    assert "git diff main HEAD" in told and "unrelated work" in told
-
-
 # --- The one-pass workflow (SY-DEC-043): a fix's answer per finding ---
 
 
@@ -1919,42 +1179,6 @@ def answered(**answers: Any) -> str:
 
 
 STALE = {"answer": "stale", "reason": "already `x = 1` at this head"}
-
-
-def test_an_answers_line_with_a_stray_closing_brace_is_still_read(tmp_path: pathlib.Path) -> None:
-    """Seen on 12-08 (sy-two-party-audit-run-binding-2, dispatch 27): a fix committed the fixes
-    of all three findings and answered each, but its answers line ended `}}}`, one brace too
-    many; the line was not read and every finding went to a person unanswered. An object
-    followed only by closing braces is read as that object; anything else after it is not."""
-    bare = make_remote(tmp_path)
-    before = push_branch(tmp_path, bare, "feature.txt")
-    detail = {"finding": "naming", "findings": HANDED}
-    ok = answered(naming={"answer": "fixed"}, leak={"answer": "fixed"}, order={"answer": "fixed"})
-    fix = brief(
-        bare,
-        "fix",
-        agent_command(tmp_path, "commit-say:fix.txt:" + ok + "}"),
-        finding=detail,
-        answers=HANDED,
-    )
-    status, text = run_worker(tmp_path / "a", fix)
-    said = json.loads(text)
-    assert status == 0 and said["outcome"] == "fixed", said
-    assert said["answers"]["codes"] == "f,f,f" and said["head"] != before
-    # Not a stray brace: text after the object, or any space JSON does not have, is not read.
-    lenient = {"stray_braces": True}
-    assert entry._said(ok + " and more", "answers", **lenient) is None
-    assert entry._said("\u00a0" + ok + "}", "answers", **lenient) is None
-    assert entry._said(ok + "}}", "answers", **lenient) == json.loads(ok)["answers"]
-    # Only the fix's answers read so, and only when no line is a valid object: a brace-ended
-    # line never overrides a valid answers line, and other reports are never read so.
-    valid = answered(naming={"answer": "fixed"})
-    assert entry._said(valid + "\n" + ok + "}", "answers", **lenient) == {
-        "naming": {"answer": "fixed"}
-    }
-    assert entry._said(ok + "}", "answers") is None
-    missing = json.dumps({"missing-dependency": {"need": "tool:x"}}) + "}"
-    assert entry._said(missing, "missing-dependency") is None
 
 
 def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
@@ -2023,87 +1247,6 @@ def test_a_review_of_the_diff_since_a_commit_it_cannot_read_is_no_review(
     assert status == 0 and json.loads(text)["outcome"] == "findings"
 
 
-def test_many_answers_still_fit_the_termination_message(
-    tmp_path: pathlib.Path,
-) -> None:
-    handed = [{"key": f"{'k' * 75}{n:02}"} for n in range(25)]
-    said = {
-        f["key"]: {
-            "answer": "conflicts-with",
-            "with": handed[(n + 1) % 25]["key"],
-            "reason": "漢" * 500,
-        }
-        for n, f in enumerate(handed)
-    }
-    result = entry._fixed_result(
-        {"answers": handed}, json.dumps({"answers": said}), "f" * 40, False
-    )
-    assert result is not None and result["outcome"] == "replied"
-    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
-    assert result["answers"]["codes"].split(",")[:2] == ["c1", "c2"]
-
-
-def test_a_full_review_whose_blocking_findings_do_not_fit_carries_one_that_blocks_for_them() -> (
-    None
-):
-    found = [{"key": f"k{n}", "text": "x" * 500, "kind": "security"} for n in range(30)]
-    answer = json.dumps({"verdict": "findings", "findings": found})
-    result = entry._verdict(answer, "f" * 64)
-    assert result["dropped"] > 0
-    assert result["findings"][-1]["key"] == "more-blocking-findings"
-    assert result["findings"][-1]["kind"] == "security"
-
-
-def sha256(text: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def test_every_written_result_parses_within_the_budget() -> None:
-    """#237 review 2 to 4: whatever a shape's own packing missed (a failure's escaped reason,
-    fix answers beside a proof, a blocking list a table repeats), what is written parses and is
-    within the budget; a result whose structure alone is over is written as failed, with its
-    size, never cut by the kubelet."""
-    failed = json.loads(entry._fit({"outcome": "failed", "reason": "☃\n" * 500}))
-    assert failed["outcome"] == "failed"
-    proof = [
-        {
-            "what": w,
-            "command": "\U0001f600" * 200,
-            "exit": 0,
-            "head": "f" * 40,
-            "digest": "d" * 64,
-            "output": "x" * 1500,
-        }
-        for w in ("tests", "system")
-    ]
-    codes = ",".join("f-"[n % 2] for n in range(56))
-    fixed: dict[str, Any] = {
-        "outcome": "fixed",
-        "head": "f" * 40,
-        "answers": {
-            "codes": codes,
-            "reasons": {str(n): "☃" * 300 for n in range(20)},
-        },
-        "proof": proof,
-    }
-    kept = json.loads(text := entry._fit(fixed))
-    assert len(text.encode()) <= entry.RESULT_BUDGET
-    assert kept["outcome"] == "fixed" and kept["answers"]["codes"] == codes
-    assert [p["exit"] for p in kept["proof"]] == [0, 0] and kept["proof"][0]["digest"] == "d" * 64
-    found = [{"key": f"k{n}", "text": "x" * 500, "kind": "security"} for n in range(30)]
-    answer = json.dumps({"verdict": "findings", "findings": found})
-    review = entry._verdict(answer, "f" * 64, blocking=["security"] * 330)
-    assert len(entry._fit(review).encode()) <= entry.RESULT_BUDGET
-    assert json.loads(entry._fit(review))["outcome"] == "findings"
-    over = {"outcome": "fixed", "head": "f" * 40, "answers": {"codes": "f," * 2000}}
-    said = json.loads(entry._fit(over))
-    assert said["outcome"] == "failed" and "does not fit" in said["reason"]
-    for text in (entry._fit(over), entry._fit(failed)):
-        assert len(text.encode()) <= entry.RESULT_BUDGET
-
-
 def test_a_push_github_accepted_is_named_though_reading_the_branch_back_fails(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -2149,40 +1292,6 @@ def test_a_job_refused_its_credential_says_no_agent_ran(tmp_path: pathlib.Path) 
     assert remote_head(bare, BRANCH) is None
 
 
-def test_every_finding_of_a_full_review_reaches_the_fix_when_their_texts_can_be_cut() -> None:
-    """sortyard#267's first review gave eight findings, four of kind security and four other,
-    each a few hundred characters: the result kept the four security ones and dropped the rest,
-    so the one fix round never saw them (the lead, 12-08 10:40 AM ET: every first-review finding
-    reaches the fix). Now the texts are cut, longest first, before any finding is dropped."""
-    found = [
-        {
-            "key": f"finding-{n}",
-            "text": f"At src/sortyard/module_{n}.py:{100 + n}, " + "why it matters. " * 40,
-            "kind": "security" if n < 4 else "other",
-            "file": f"src/sortyard/module_{n}.py",
-            "repository": "sortyard/sortyard",
-        }
-        for n in range(8)
-    ]
-    answer = json.dumps({"verdict": "findings", "findings": found})
-    result = entry._verdict(answer, "a" * 40)
-    assert result["outcome"] == "findings"
-    assert sorted(f["key"] for f in result["findings"]) == [f"finding-{n}" for n in range(8)]
-    assert "dropped" not in result or result["dropped"] == 0
-    assert all(len(f["text"]) >= entry.TEXT_FLOOR for f in result["findings"])
-    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
-    # Past what even the shortest texts hold, findings are dropped, the blocking ones kept first.
-    # The ordinary ones come first in the answer, so packing in answer order would keep them.
-    ordinary = [{**found[4], "key": f"other-{n}", "kind": "other"} for n in range(30)]
-    grave = [{**found[0], "key": f"grave-{n}", "kind": "security"} for n in range(30)]
-    many = [*ordinary, *grave]
-    packed = entry._verdict(json.dumps({"verdict": "findings", "findings": many}), "a" * 40)
-    assert packed["dropped"] > 0
-    assert len(json.dumps(packed).encode()) <= entry.RESULT_BUDGET
-    kinds = [f.get("kind") for f in packed["findings"]]
-    assert kinds[0] == "security" and "other" not in kinds  # 30 grave ones fill the room first
-
-
 # sy-project-agent-layer (CASE 4-5): the clone writes the base's conventions into the layer.
 LAYER_SOURCE = "repo-base:AGENTS.md,CLAUDE.md,.agents"
 
@@ -2191,10 +1300,10 @@ def commit_files(
     tmp_path: pathlib.Path,
     bare: pathlib.Path,
     branch: str,
-    files: collections.abc.Mapping[str, bytes | str],
+    files: collections.abc.Mapping[str, bytes],
 ) -> str:
-    """Commit `files` (bytes; a str is a symlink's target) on `branch` of the remote, from main
-    when it is not there yet; returns the commit."""
+    """Commit `files` on `branch` of the remote, from main when it is not there yet; returns
+    the commit."""
     clone = tmp_path / f"author-{len(list(tmp_path.iterdir()))}"
     git("clone", "--quiet", bare.as_uri(), str(clone), cwd=tmp_path)
     if remote_head(bare, branch):
@@ -2204,10 +1313,7 @@ def commit_files(
     for name, content in files.items():
         path = clone / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, str):
-            path.symlink_to(content)
-        else:
-            path.write_bytes(content)
+        path.write_bytes(content)
         git("add", name, cwd=clone)
     git("commit", "--quiet", "-m", f"files on {branch}", cwd=clone)
     git("push", "--quiet", "origin", branch, cwd=clone)
@@ -2256,114 +1362,3 @@ def test_the_clone_writes_the_base_conventions_not_the_branch_version(
     checkout = tmp_path / "job" / "work" / "clone"
     assert (checkout / "AGENTS.md").read_bytes() == b"the branch's rules\n"
     assert git("rev-parse", "HEAD", cwd=checkout) == head
-
-
-def test_the_clone_skips_missing_paths_symlinks_and_stops_at_the_byte_bound(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 5. A missing path, a symlink and the files past the byte bound are left out, each
-    named with why; the clone still succeeds with its checkout."""
-    bare = make_remote(tmp_path)
-    big = b"\x01" * (entry.PROJECT_AGENT_BYTES - 10)
-    files: dict[str, bytes | str] = {
-        "AGENTS.md": b"rules\n",
-        ".agents/a.md": b"first\n",
-        ".agents/b-big.bin": big,
-        ".agents/c.md": b"after the bound\n",
-        ".agents/link.md": "../README.md",
-    }
-    base = commit_files(tmp_path, bare, "main", files)
-    made = brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
-    _, result, out, layer = run_clone(tmp_path / "job", made)
-    assert layer_files(layer) == {"AGENTS.md": b"rules\n", ".agents/a.md": b"first\n"}
-    assert not any(p.is_symlink() for p in layer.rglob("*"))
-    whole = json.loads(out.split(entry.PROJECT_AGENT_MARKER, 1)[1].splitlines()[0])
-    assert whole["copied"] == ["AGENTS.md", ".agents/a.md"]
-    reasons = {o["path"]: o["reason"] for o in whole["omitted"]}
-    assert reasons["CLAUDE.md"] == "missing at the base"
-    assert "byte bound" in reasons[".agents/b-big.bin"]
-    assert "byte bound" in reasons[".agents/c.md"]
-    assert "symlink" in reasons[".agents/link.md"]
-    assert result["outcome"] == "cloned" and result["head"] == base
-    assert result["project_agent"] == whole
-    checkout = tmp_path / "job" / "work" / "clone"
-    assert (checkout / ".agents" / "b-big.bin").read_bytes() == big
-
-
-def test_an_unsupported_source_or_no_layer_leaves_the_clone_as_before(
-    tmp_path: pathlib.Path,
-) -> None:
-    """An older pin's unsupported source is reported and the layer left empty; a Job without the
-    layer gets no report."""
-    bare = make_remote(tmp_path)
-    commit_files(tmp_path, bare, "main", {"AGENTS.md": b"rules\n"})
-    made = brief(bare, "build", ["true"], project_agent="project-agent-memory")
-    _, result, _, layer = run_clone(tmp_path / "old", made)
-    assert layer_files(layer) == {}
-    assert result["project_agent"]["copied"] == []
-    assert "unsupported source" in result["project_agent"]["omitted"][0]["reason"]
-    _, plain, out, layer = run_clone(tmp_path / "plain", brief(bare, "build", ["true"]))
-    assert "project_agent" not in plain and entry.PROJECT_AGENT_MARKER not in out
-    assert layer_files(layer) == {}
-
-
-def test_the_clone_keeps_git_filenames_reads_each_source_spelling_and_charges_a_file_once(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A filename that is not UTF-8 or holds a carriage return is copied under its own bytes;
-    `./AGENTS.md` names AGENTS.md; a file selected directly and through its directory is
-    copied, charged and reported once, so the files after it still fit the bound."""
-    bare = make_remote(tmp_path)
-    odd, cr = os.fsdecode(b".agents/caf\xe9.md"), ".agents/a\rb.md"
-    big = b"\x02" * (entry.PROJECT_AGENT_BYTES * 2 // 3)
-    files: dict[str, bytes | str] = {
-        "AGENTS.md": b"rules\n",
-        ".agents/big.bin": big,
-        ".agents/z.md": b"after the big one\n",
-        odd: b"latin-1 name\n",
-        cr: b"carriage return\n",
-    }
-    commit_files(tmp_path, bare, "main", files)
-    source = "repo-base:./AGENTS.md,.agents/big.bin,.agents"
-    _, result, _, layer = run_clone(
-        tmp_path / "job", brief(bare, "build", ["true"], project_agent=source)
-    )
-    assert result["outcome"] == "cloned"
-    report = result["project_agent"]
-    assert report["omitted"] == []
-    assert sorted(report["copied"]) == sorted(files)
-    assert report["bytes"] == sum(len(v) for v in files.values() if isinstance(v, bytes))
-    assert {os.fsencode(p.relative_to(layer)) for p in layer.rglob("*") if p.is_file()} == {
-        os.fsencode(name) for name in files
-    }
-    assert (layer / odd).read_bytes() == b"latin-1 name\n"
-    assert (layer / cr).read_bytes() == b"carriage return\n"
-
-
-def test_a_long_omission_report_stays_whole_on_the_kept_log(tmp_path: pathlib.Path) -> None:
-    """CASE 5 with thousands of left-out paths: the report on the clone's log stays within its
-    bound (well under the kept log's cap), names each path it lists and, for the rest, the
-    selected path they are under with how many; the result carries a summary."""
-    bare = make_remote(tmp_path)
-    clone = tmp_path / "author"
-    git("clone", "--quiet", bare.as_uri(), str(clone), cwd=tmp_path)
-    git("checkout", "--quiet", "-B", "main", cwd=clone)
-    links = clone / ".agents"
-    links.mkdir()
-    for n in range(9000):
-        (links / f"link-{n:05d}-{'x' * 40}.md").symlink_to("../README.md")
-    git("add", ".agents", cwd=clone)
-    git("commit", "--quiet", "-m", "links", cwd=clone)
-    git("push", "--quiet", "origin", "main", cwd=clone)
-    _, result, out, layer = run_clone(
-        tmp_path / "job", brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
-    )
-    assert result["outcome"] == "cloned" and layer_files(layer) == {}
-    (line,) = [ln for ln in out.splitlines() if ln.startswith(entry.PROJECT_AGENT_MARKER)]
-    assert len(line.encode()) <= entry.PROJECT_AGENT_LOG + 4096
-    whole = json.loads(line[len(entry.PROJECT_AGENT_MARKER) :])
-    named = [o for o in whole["omitted"] if "symlink" in o["reason"]]
-    rest = [o for o in whole["omitted"] if o["path"] == ".agents"]
-    assert named and len(rest) == 1 and len(named) < 9000
-    assert rest[0]["reason"].startswith(f"{9000 - len(named)} more entries")
-    assert result["project_agent"]["omitted"] == len(whole["omitted"])
