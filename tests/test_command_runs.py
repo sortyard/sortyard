@@ -690,6 +690,19 @@ def test_a_message_that_would_spell_a_secret_names_no_file(
     assert "out/" not in "".join(lines) + json.dumps(result)
 
 
+@pytest.mark.parametrize("value", ["Left out: 1", "Results of", "The command ended"])
+def test_a_message_whose_own_words_are_a_secret_is_empty(
+    tmp_path: pathlib.Path, value: str
+) -> None:
+    """Without the files' names it would hold the secret yet: the results are kept with no text."""
+    script = "mkdir out; echo x > out/x; ln -s /etc/passwd out/link"
+    result, bare = ran(tmp_path, script, value)
+    assert (result["outcome"], result["left_out"]) == ("completed", ["1 (not a regular file)"])
+    branch = result["results_branch"]
+    assert git("log", "-1", "--format=%B", branch, cwd=bare) == ""
+    assert git("show", f"{branch}:out/x", cwd=bare) == "x"
+
+
 def test_a_name_that_holds_a_secret_is_not_given(tmp_path: pathlib.Path) -> None:
     lines: list[str] = []
     script = 'mkdir out; echo x > "out/$WAREHOUSE_KEY"; ln -s /etc/passwd out/link'
@@ -824,6 +837,33 @@ def test_a_command_that_ended_as_its_limit_came_keeps_its_end(
     patched(tmp_path, monkeypatch, "command", code)
     result, _ = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
     assert (result["outcome"], result["exit_code"]) == ("completed", 0)
+
+
+def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
+    tmp_path: pathlib.Path,
+) -> None:
+    """At once: a command that takes its time to stop gets none past the notice."""
+    script = (
+        "trap 'sleep 1; echo late > out/late.txt; exit 0' TERM; mkdir out;"
+        " echo part > out/part.txt; kill -TERM $PPID; while :; do sleep 0.1; done"
+    )
+    result, bare = ran(tmp_path, script)
+    assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
+    assert git("ls-tree", "-r", "--name-only", result["results_branch"], "out/", cwd=bare) == (
+        "out/part.txt"
+    )
+    assert result["stopped"] is True
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
+
+
+def test_a_container_killed_whole_still_has_its_results_pushed(tmp_path: pathlib.Path) -> None:
+    """Out of memory, the kernel kills the entry point with the command: nothing is sealed."""
+    lines: list[str] = []
+    script = "mkdir out; echo part > out/part.txt; kill -9 $PPID; sleep 1"
+    result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
+    assert any("container was killed" in line for line in lines)
 
 
 THEIRS = "$(git -c user.name=x -c user.email=x@x commit-tree -p main -m theirs main^{tree})"
