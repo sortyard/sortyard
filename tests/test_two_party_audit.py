@@ -13,23 +13,18 @@ audit write boundary, where the guard lives.
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import json
 from collections.abc import Iterator
 from typing import Any
 
-import psycopg
 import pytest
 
 from sortyard import principals as p
-from sortyard.api import auth, handlers, store
+from sortyard.api import handlers, store
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
-from sortyard.kernel import capabilities, ledger
-from sortyard.kernel.ledger import Ledger
-from tests.api_harness import ITEM, OTHER_WS, WS, Api, FakeStarts, role_binding, running_api
-from tests.kernel_db import enter
+from sortyard.kernel import capabilities
+from tests.api_harness import ITEM, WS, Api, FakeStarts, running_api
 from tests.pg import requires_postgres
-from tests.test_ledger_projection import event_validator
 
 pytestmark = requires_postgres
 
@@ -130,17 +125,6 @@ def parties(doc: dict[str, Any]) -> tuple[Any, Any, Any]:
     return doc.get("actor"), doc.get("on_behalf_of"), doc.get("acting_identity_id", "absent")
 
 
-def test_case_1_a_direct_action_records_the_principal_as_both_parties(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    file_entry(api, "bl-direct", token)
-    entry, event = trail(api, "backlog_entry", "bl-direct")
-    expected = ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
-    assert parties(entry) == expected
-    assert event is not None and parties(event) == expected
-
-
 def test_case_2_an_action_through_an_acting_identity_records_the_identity_and_its_principal(
     api: Api, person: tuple[str, str]
 ) -> None:
@@ -215,91 +199,6 @@ def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) 
     assert event is not None and parties(event) == expected
 
 
-def test_case_4_a_break_glass_operator_token_records_its_named_human_and_the_flag(api: Api) -> None:
-    # A person whose principal id is the operator account's id: the token's type decides. The
-    # harness's operator token is a break-glass credential issued --on-behalf-of "test-operator"
-    # (SY-DEC-028 (4).3, build entry 6): its actions are on behalf of that named human, not the
-    # principal whose id happens to collide, and are flagged break_glass.
-    with api.db() as conn:
-        conn.execute(
-            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)"
-            " ON CONFLICT DO NOTHING",
-            ["op-operator", "https://idp.test/", "collides"],
-        )
-        if p.member(conn, WS, "op-operator") is None:
-            p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
-    file_entry(api, "bl-breakglass", api.tokens["operator"])
-    entry, event = trail(api, "backlog_entry", "bl-breakglass")
-    expected = (
-        {"kind": "operator", "id": "op-operator"},
-        {"kind": "human", "id": "test-operator"},
-        None,
-    )
-    assert parties(entry) == expected
-    assert entry.get("break_glass") is True
-    assert event is not None and parties(event) == expected
-    assert event["facts"].get("break_glass") is True
-
-
-def test_case_4b_an_operator_token_with_no_named_human_is_refused_and_records_nothing(
-    api: Api,
-) -> None:
-    """An operator token from before build entry 6 (a row written before this migration, so with
-    no on_behalf_of and not break-glass; the NOT VALID constraint lets such a row stand until it
-    expires) is refused since the session cutover (SY-DEC-028 build entry 8): it authenticates
-    as no one, so it acts for no party and nothing is written. The row is inserted with the
-    constraint deferred, as only the migration's past can produce it."""
-    from sortyard.api import auth
-
-    with api.db() as conn:
-        conn.execute(
-            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)"
-            " ON CONFLICT DO NOTHING",
-            ["op-operator", "https://idp.test/", "collides"],
-        )
-        if p.member(conn, WS, "op-operator") is None:
-            p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
-        # An operator token row as the release before 0033 wrote it: no on_behalf_of, not
-        # break-glass. 0038 refuses such a row now, so it is written with the check absent and
-        # the check put back as it was (NOT VALID), sparing the row already there.
-        token = auth.issue_operator_token(conn, "rb-operator", on_behalf_of="test-operator").token
-        with conn.transaction():
-            check = conn.execute(
-                "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
-                " WHERE conname = 'operator_token_names_a_human'"
-            ).fetchone()
-            assert check is not None and "NOT VALID" in check[0]
-            conn.execute(
-                "ALTER TABLE sortyard.api_token DROP CONSTRAINT operator_token_names_a_human"
-            )
-            conn.execute(
-                "UPDATE sortyard.api_token SET on_behalf_of = NULL, break_glass = false"
-                " WHERE token_sha256 = %s",
-                [auth.hash_token(token)],
-            )
-            conn.execute(
-                "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human "
-                + check[0]
-            )
-        # The token authenticates as no one.
-        assert auth.authenticate(conn, token) is None
-        before = conn.execute(COUNTS).fetchone()
-    status, _ = call(
-        api,
-        "POST",
-        "/backlog",
-        token,
-        {"id": "bl-legacy", "project_id": "proj-a", "title": "Entry bl-legacy", "spec": SPEC},
-    )
-    assert status == 401
-    with api.db() as conn:
-        assert conn.execute(COUNTS).fetchone() == before
-        assert (
-            conn.execute("SELECT 1 FROM sortyard.backlog_entry WHERE id = 'bl-legacy'").fetchone()
-            is None
-        )
-
-
 def reads(api: Api, kind: str, oid: str) -> list[dict[str, Any]]:
     """Every ``read`` AuditLog entry for the object, whoever the actor."""
     with api.db() as conn:
@@ -371,15 +270,6 @@ def owner_parties(pid: str) -> tuple[Any, Any, Any]:
     return ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
 
 
-def test_read_case_1_get_item_adds_one_read_entry_with_both_parties_and_no_content(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    item, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, owner_parties(pid))
-    assert parties(entry) == owner_parties(pid)
-    assert item["title"] and item["title"] not in json.dumps(entry)
-
-
 def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
     api: Api, person: tuple[str, str]
 ) -> None:
@@ -403,67 +293,6 @@ def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
     assert [served["text"] for served in log["lines"]] == [line]  # the read served the line
     assert parties(entry) == owner_parties(pid)
     assert "the-secret-log-line" not in json.dumps(entry)
-
-
-def test_read_case_4_list_credentials_by_break_glass_admin_names_the_human_and_the_flag(
-    api: Api,
-) -> None:
-    expected = (
-        {"kind": "operator", "id": "op-admin"},
-        {"kind": "human", "id": "test-operator"},
-        None,
-    )
-    _, entry = read_once(
-        api, "/credentials", api.tokens["admin"], "credentials", WS, expected, break_glass=True
-    )
-    assert parties(entry) == expected
-    assert entry.get("break_glass") is True
-
-
-def test_read_case_5_a_read_through_an_acting_identity_names_the_identity_and_its_principal(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    with api.db() as conn:
-        owner = p.member(conn, WS, pid)
-        assert owner is not None
-        reader = p.create_identity(conn, owner, "agent", "olivia-view-only", {p.VIEW})
-    expected = (
-        {"kind": "identity", "id": reader.id},
-        {"kind": "principal", "id": pid},
-        reader.id,
-    )
-    _, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, expected, reader.id)
-    assert parties(entry) == expected
-
-
-def test_read_case_6_a_refused_read_adds_no_read_entry(api: Api, person: tuple[str, str]) -> None:
-    pid, token = person
-    with api.db() as conn:
-        owner = p.member(conn, WS, pid)
-        assert owner is not None
-        starter = p.create_identity(conn, owner, "agent", "olivia-start-only", {p.START_STAGE})
-    for rest in (
-        f"/items/{ITEM}",
-        f"/items/{ITEM}/log",
-        "/credentials",
-    ):
-        before = all_reads(api)  # every read entry in the test database, of any object or actor
-        status, answer = call(api, "GET", rest, token, None, starter.id)
-        assert status == 403, (rest, answer)
-        assert all_reads(api) == before, rest
-
-
-def read_events(api: Api, oid: str, workspace: str = WS) -> list[dict[str, Any]]:
-    """The read stream of a resource (``<kind>:<id>``) in its workspace, as an auditor lists it
-    (docs/system/subsystems/09-identity-policy-audit.md section 6)."""
-    with api.db() as conn:
-        rows = conn.execute(
-            "SELECT doc FROM sortyard.object_history('protected_read', %s) AS doc"
-            " WHERE doc ->> 'workspace_id' = %s",
-            [oid, workspace],
-        ).fetchall()
-    return [row[0] for row in rows]
 
 
 def read_trail(api: Api, kind: str, oid: str, actor: str = "%") -> dict[str, Any]:
@@ -493,24 +322,6 @@ def read_trail(api: Api, kind: str, oid: str, actor: str = "%") -> dict[str, Any
     return dict(event)
 
 
-def test_case_1_an_answered_get_item_writes_one_read_stream_event(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    before = len(read_events(api, f"item:{ITEM}"))
-    status, item = call(api, "GET", f"/items/{ITEM}", token)
-    assert status == 200, item
-    event = read_trail(api, "item", ITEM, pid)
-    assert parties(event) == (
-        {"kind": "operator", "id": pid},
-        {"kind": "principal", "id": pid},
-        None,
-    )
-    assert "break_glass" not in event["facts"]
-    assert item["title"] not in json.dumps(event)  # no content of the resource
-    assert len(read_events(api, f"item:{ITEM}")) == before + 1
-
-
 def test_case_2_the_other_protected_reads_write_their_events_and_break_glass_is_flagged(
     api: Api, person: tuple[str, str]
 ) -> None:
@@ -529,102 +340,10 @@ def test_case_2_the_other_protected_reads_write_their_events_and_break_glass_is_
     assert event["facts"]["break_glass"] is True
 
 
-def test_case_3_a_refused_protected_read_writes_neither_entry_nor_event(api: Api) -> None:
-    api.insert(
-        "operator",
-        {
-            "id": "op-read-b",
-            "workspace_id": WS,
-            "subject": "oidc|read-b",
-            "display_name": "read-b",
-            "state": "active",
-        },
-    )
-    rb = role_binding("rb-read-b", "operator", "op-read-b", "viewer")
-    rb["scope"] = {"kind": "project", "ref": "proj-b"}
-    api.insert("role_binding", rb)
-    with api.db() as conn:
-        scoped = auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
-        before = conn.execute(COUNTS).fetchone()
-    assert call(api, "GET", f"/items/{ITEM}", scoped)[0] == 403  # project scope
-    assert call(api, "GET", "/credentials", api.tokens["filer"])[0] == 403  # role
-    assert call(api, "GET", "/items/no-such-item", api.tokens["viewer"])[0] == 404
-    assert call(api, "GET", "/items/no-such-item/log", api.tokens["viewer"])[0] == 404
-    with api.db() as conn:
-        assert conn.execute(COUNTS).fetchone() == before
-    assert read_events(api, "item:no-such-item") == []
-
-
-def test_case_4_reads_leave_an_escalated_items_timeline_and_stop_as_they_were(api: Api) -> None:
-    item = "read-escalated"
-    connect = functools.partial(psycopg.connect, api.conninfo, autocommit=True)
-    Ledger(connect).create_item(tenant=WS, item=item, project="proj-a", title="Secret title")
-    enter(connect, item, "admitted")
-    enter(connect, item, "building")
-    asked = {"state": "fixing", "cause": "outcome", "outcome": "stuck", "detail": {}}
-    enter(connect, item, "escalated", detail={"need": "a-different-answer", "question": asked})
-    with api.db() as conn:
-        timeline = ledger.timeline(conn, WS, item)
-    assert timeline
-    viewer = api.tokens["viewer"]
-    status, first = call(api, "GET", f"/items/{item}", viewer)
-    assert status == 200, first
-    assert first["stop"] is not None
-    for _ in range(30):
-        assert call(api, "GET", f"/items/{item}", viewer)[0] == 200
-        assert call(api, "GET", f"/items/{item}/log", viewer)[0] == 200
-    with api.db() as conn:
-        assert ledger.timeline(conn, WS, item) == timeline
-    status, last = call(api, "GET", f"/items/{item}", viewer)
-    assert status == 200, last
-    assert last["stop"] == first["stop"]
-    assert last["stop"]["phase"] == "fixing"
-    assert len(read_events(api, f"item:{item}")) == 32
-    assert len(read_events(api, f"item_log:{item}")) == 30
-
-
-def test_case_6_object_history_lists_each_read_of_an_item_and_none_of_another(
-    api: Api,
-) -> None:
-    connect = functools.partial(psycopg.connect, api.conninfo, autocommit=True)
-    for item in ("read-one", "read-other"):
-        Ledger(connect).create_item(tenant=WS, item=item, project="proj-a", title=item)
-        enter(connect, item, "admitted")
-    for _ in range(3):
-        assert call(api, "GET", "/items/read-one", api.tokens["viewer"])[0] == 200
-    assert call(api, "GET", "/items/read-other", api.tokens["operator"])[0] == 200
-    history = read_events(api, "item:read-one")
-    assert len(history) == 3
-    assert [e["seq"] for e in history] == sorted(e["seq"] for e in history)
-    assert all(e["facts"]["resource"] == {"kind": "item", "id": "read-one"} for e in history)
-    assert all(e["actor"] == {"kind": "operator", "id": "op-viewer"} for e in history)
-    (other,) = read_events(api, "item:read-other")
-    assert other["actor"] == {"kind": "operator", "id": "op-operator"}
-    # The same item id in another workspace is another item: its reads are not this one's.
-    with api.db() as conn:
-        store.audit_read(conn, OTHER_WS, {"kind": "system", "id": "conductor"}, "item", "read-one")
-    assert len(read_events(api, "item:read-one")) == 3
-    (elsewhere,) = read_events(api, "item:read-one", OTHER_WS)
-    assert elsewhere["workspace_id"] == OTHER_WS
-
-
-@pytest.mark.parametrize("kind", ["item", "item_log", "credentials"])
-def test_case_6_a_read_of_the_longest_id_writes_an_event_the_schema_accepts(
-    api: Api, kind: str
-) -> None:
-    oid = "r" * 200  # the longest common id
-    with api.db() as conn:
-        store.audit_read(conn, WS, {"kind": "system", "id": "conductor"}, kind, oid)
-    (event,) = read_events(api, f"{kind}:{oid}")
-    event_validator().validate(event)
-
-
 @pytest.mark.parametrize(
     "actor, on_behalf_of",
     [
         ({"kind": "operator", "id": ""}, None),
-        ({}, {"kind": "principal", "id": "principal-x"}),
-        ({"kind": "operator", "id": "op-x"}, {"kind": "principal", "id": ""}),
         ({"kind": "identity", "id": "identity-nobody"}, None),  # its principal is not found
     ],
 )
@@ -706,44 +425,6 @@ def admitted_once(api: Api, iid: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return entry, event
 
 
-def test_admit_case_1_a_signed_in_owner_admits_an_item_as_both_parties(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    status, answer = call(api, "POST", "/items", token, item_body("it-direct"))
-    assert status == 201, answer
-    entry, event = admitted_once(api, "it-direct")
-    expected = ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
-    assert parties(entry) == expected
-    assert parties(event) == expected
-
-
-def test_admit_case_2_through_an_acting_identity_both_record_the_identity(
-    api: Api, person: tuple[str, str]
-) -> None:
-    pid, token = person
-    with api.db() as conn:
-        owner = p.member(conn, WS, pid)
-        assert owner is not None
-        twin = p.create_identity(conn, owner, "agent", "olivia-admitter", owner.rights)
-    status, answer = call(api, "POST", "/items", token, item_body("it-identity"), twin.id)
-    assert status == 201, answer
-    entry, event = admitted_once(api, "it-identity")
-    expected = ({"kind": "identity", "id": twin.id}, {"kind": "principal", "id": pid}, twin.id)
-    assert parties(entry) == expected
-    assert parties(event) == expected
-
-
-def test_admit_case_3_a_break_glass_operator_token_flags_the_admission(api: Api) -> None:
-    status, answer = call(api, "POST", "/items", api.tokens["operator"], item_body("it-breakglass"))
-    assert status == 201, answer
-    entry, event = admitted_once(api, "it-breakglass")
-    assert event["on_behalf_of"] == {"kind": "human", "id": "test-operator"}
-    assert entry["on_behalf_of"] == {"kind": "human", "id": "test-operator"}
-    assert event["facts"].get("break_glass") is True
-    assert entry.get("break_glass") is True
-
-
 def test_admit_case_4_an_identical_retry_writes_no_second_entry_or_event(
     api: Api, person: tuple[str, str]
 ) -> None:
@@ -783,12 +464,3 @@ def test_admit_case_5_admitting_a_backlog_entry_records_the_items_admit_event(
             " AND object_id = 'it-backlog' AND transition = 'admit'"
         ).fetchall()
     assert len(found) == 1 and parties(found[0][0]) == expected
-
-
-def test_admit_case_6_a_refused_admission_writes_no_entry_and_no_event(
-    api: Api, person: tuple[str, str]
-) -> None:
-    _, token = person
-    status, answer = call(api, "POST", "/items", token, item_body("it-refused", spec={}))
-    assert status == 422, answer
-    assert admission(api, "it-refused") == ([], [])

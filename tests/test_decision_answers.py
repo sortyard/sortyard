@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import pathlib
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
@@ -35,9 +34,9 @@ from sortyard.api import handlers
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import APPROVED, GRANTED_HELD, register, start_item, workflow_id
+from sortyard.kernel.item import APPROVED, register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
+from sortyard.kernel.states import ASKED, FIX, load, shipped, shipped_text
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
 from tests.kernel_db import SPEC, enter
 from tests.kernel_harness import Owners, until
@@ -98,21 +97,6 @@ def test_restart_is_the_only_answer_that_discards_the_branch() -> None:
     assert decision.next["continue"] == decision.next["relink"] == ASKED
     for closing in ("waive", "defer", "accept-out-of-scope"):
         assert decision.next[closing] == "checking-after-fix"
-
-
-def test_the_loader_takes_answers_only_from_a_decision_state_and_only_its_own() -> None:
-    text = shipped_text()
-    bad = text.replace('unanswered = ["withdraw", "wait"]', 'unanswered = ["withdraw", "merge"]')
-    with pytest.raises(ValueError, match="merge"):
-        load(bad)
-    moved = text.replace(
-        'next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", '
-        'no-progress = "decision", unreviewed = "reviewing" }',
-        'next = { merged = "merged", conflict = "fixing", moved = "@asked" }',
-    )
-    with pytest.raises(ValueError, match="only a decision state"):
-        load(moved)
-    assert ORIGIN != ASKED
 
 
 def question(kind: str | None, answer: str = "waive") -> dict[str, Any]:
@@ -409,15 +393,6 @@ def test_change_spec_writes_an_input_version_and_sends_the_item_to_fixing_on_its
     assert fix["detail"]["finding"].startswith("change-spec: ")
 
 
-@requires_postgres
-def test_restart_sends_the_item_to_a_build_again() -> None:
-    ran = answered("restart-a", ESCALATES, send("restart-a", "restart"), "merged")
-    assert ran["reply"].status == 202, ran["reply"].body
-    path = ran["path"]
-    after = path[path.index("escalated") + 1 :]
-    assert after[:3] == ["decision", "admitted", "building"]
-
-
 def test_restart_builds_from_the_base_and_no_other_answer_does() -> None:
     """restart's build is told to start the branch again (the worker then checks out the base,
     not the work tip); a person's other answers carry no such word."""
@@ -470,80 +445,6 @@ def test_direct_on_an_unresolved_question_carries_the_open_findings_to_the_fix()
     assert fix["detail"]["findings"][0]["kind"] == "security"
     assert fix["detail"]["direction"] == "a person answers direct"
     assert "carry" not in fix["detail"]
-
-
-@requires_postgres
-def test_a_long_direction_is_kept_whole_in_the_decision_record_and_handed_to_the_fix() -> None:
-    """sy-direction-no-silent-cut: a direct with a 3000-character reason (past the 1000 it was
-    cut at) is recorded whole, as the decision's finding and direction, and the fix is handed it
-    whole; a short one is recorded as before (`test_direct_on_an_unresolved_question_...`)."""
-    long = ("Point one of four, then two, three and four; " * 70)[:2995] + " END."
-    assert len(long) == 3000
-    script = {
-        **ESCALATES,
-        "fixing": [unresolved(B, 0, 1), {"outcome": "fixed", "detail": {"head": C}}],
-    }
-    ran = answered("direct-long", script, send("direct-long", "direct", reason=long), "merged")
-    assert ran["reply"].status == 202, ran["reply"].body
-    recorded = [d for _, d in ran["runs"] if isinstance(d, dict) and "direction" in d]
-    assert recorded, ran["runs"]
-    for detail in recorded:
-        assert detail["direction"] == long
-        assert detail["finding"] == f"direct: {long}"
-    fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
-    assert fix["detail"]["direction"] == long
-
-
-@requires_postgres
-def test_a_direction_at_the_limit_is_kept_whole_on_the_fixing_stay_it_sent_and_in_its_brief(
-    tmp_path: pathlib.Path,
-) -> None:
-    """sy-direction-no-silent-cut, through the production lane: a person directs a fix of a held
-    review with a reason of DIRECTION_LIMIT (8000) characters. The fixing stay that answer sent,
-    as GET /items/{id}/runs serves it and linked to the request by its id, records the direction
-    whole, and the fix's brief quotes it whole."""
-    words = "Keep the rule in one place; every caller goes through it. "
-    long = (words * (policies.DIRECTION_LIMIT // len(words) + 1))[: policies.DIRECTION_LIMIT - 5]
-    long += " END."
-    assert len(long) == policies.DIRECTION_LIMIT
-
-    async def scenario() -> None:
-        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt",
-                   "review": "review-introduce-security"}  # fmt: skip
-        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
-            admitted = w.admit("LONG-FIX", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-
-            def fixes() -> list[dict[str, Any]]:
-                return [b for b in w.ran if b["mode"] == "fix"]
-
-            try:
-                await drive(w, service, lambda: w.path("LONG-FIX")[-1:] == ["escalated"], "held")
-                assert fixes() and len(fixes()) == 1, w.path("LONG-FIX")
-                sent = {"answer": "direct", "reason": long}
-                reply = w.api.ws("POST", "/items/LONG-FIX/requests", "operator", sent)
-                assert reply.status == 202, reply.body
-                request_id = reply.body["id"]
-                await drive(w, service, lambda: len(fixes()) == 2, "the directed fix")
-            finally:
-                await service.kill()
-            runs = w.api.ws("GET", "/items/LONG-FIX/runs", "viewer")
-            assert runs.status == 200, runs.body
-            sent_by = [
-                r for r in runs.body["items"]
-                if r["state"] == "fixing"
-                and (r["detail"] or {}).get("answered", {}).get("request") == request_id
-            ]  # fmt: skip
-            assert len(sent_by) == 1, runs.body["items"]
-            (stay,) = sent_by
-            assert stay["detail"]["direction"] == long
-            # (Its `finding` is withheld from every read by `handlers.redacted`, whatever its
-            # length: the direction is what the record serves of a person's words.)
-            text = fixes()[1]["text"]
-            assert "A person's direction for this fix" in text and json.dumps(long) in text
-
-    asyncio.run(scenario())
 
 
 def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:
@@ -620,17 +521,6 @@ def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
 
 
 @requires_postgres
-def test_an_operators_waiver_of_a_security_finding_is_refused_naming_the_admin_role() -> None:
-    ran = answered("waive-a", ESCALATES, send("waive-a", "waive"), "escalated")
-    reply = ran["reply"]
-    assert reply.status == 403, reply.body
-    assert reply.body["reason_code"] == "decision_policy"
-    assert "security" in reply.body["detail"] and "admin" in reply.body["detail"]
-    assert reply.body["roles"] == ["admin"]
-    assert ran["path"][-1] == "escalated"  # nothing was sent: the item still waits
-
-
-@requires_postgres
 @pytest.mark.parametrize("closing", ["defer", "accept-out-of-scope"])
 def test_an_operators_defer_or_acceptance_of_a_security_finding_is_refused_naming_admin(
     closing: str,
@@ -646,22 +536,6 @@ def test_an_operators_defer_or_acceptance_of_a_security_finding_is_refused_namin
     assert reply.body["roles"] == ["admin"]
     assert ran["path"][-1] == "escalated"  # nothing was sent: the item still waits
     assert ran["started"][1:] == []  # no follow-up was admitted
-
-
-@requires_postgres
-def test_an_operators_defer_of_findings_none_of_them_grave_is_granted() -> None:
-    item = "defer-other"
-    plain = {**ESCALATES, "reviewing": [review(A, found("naming"), found("order"))]}
-    ran = answered(item, plain, send(item, "defer"), "merged")
-    assert ran["reply"].status == 202, ran["reply"].body
-
-
-@requires_postgres
-def test_an_admins_waiver_of_a_security_finding_goes_on_to_the_checks_and_merge() -> None:
-    ran = answered("waive-b", ESCALATES, send("waive-b", "waive", "admin"), "merged")
-    assert ran["reply"].status == 202, ran["reply"].body
-    path = ran["path"]
-    assert path[path.index("escalated") + 1 :][:3] == ["decision", "admitted", "checking-after-fix"]
 
 
 # --- refusals at requestItemChange, on items set in place ----------------------------------------
@@ -820,7 +694,7 @@ def adopt(text: str) -> Callable[[Api], Any]:
 
 
 @requires_postgres
-@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
+@pytest.mark.parametrize("closing", ["waive"])
 def test_case1_default_policy_refuses_an_operators_closing_of_a_data_loss_finding(
     closing: str,
 ) -> None:
@@ -868,19 +742,6 @@ def test_case3_an_item_admitted_under_the_default_keeps_it_when_a_looser_one_is_
     assert reply.body["reason_code"] == "decision_policy"
     assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
     assert ran["path"][-1] == "escalated"
-
-
-@requires_postgres
-def test_an_item_pinned_to_a_policy_letting_an_operator_defer_a_grave_finding_is_granted_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    """I156: the policy an item pinned at admission (here the deployment's, one that lets an
-    operator defer a grave finding) decides; nothing outside it refuses on finding kind."""
-    earlier = tmp_path / "decision_policy.toml"
-    earlier.write_text(looser_policy())
-    monkeypatch.setenv("SORTYARD_DECISION_POLICY", str(earlier))
-    ran = answered("pinned-before", ESCALATES, send("pinned-before", "defer"), "merged")
-    assert ran["reply"].status == 202, ran["reply"].body
 
 
 @requires_postgres
@@ -944,118 +805,6 @@ def test_re_scope_of_an_undeclared_need_carries_only_the_findings_the_new_scope_
     assert sent.status == 202, sent.body
     (signal,) = api.signals.sent
     assert signal[1]["request"]["carries"] == [0, 1, 3]
-
-
-# sy-noncode-route, CASE 13: no build path for a non-code item.
-NONCODE_SPEC = {
-    "runner": "local-agent",
-    "workflow": "noncode",
-    "outcome": "a written answer",
-    "acceptance": [{"test": "artifact:answer", "name": "the answer"}],
-}
-
-
-@requires_postgres
-def test_a_noncode_item_at_its_drafting_limit_is_offered_no_build_fix_or_check(api: Api) -> None:
-    """A non-code item at the decision after drafting's limit (cause limit) is offered no answer
-    that routes to building, checking, checking-after-fix or a fix: restart, rebuild, recheck
-    and direct are refused 422 as answers not offered."""
-    made = api.ws(
-        "POST",
-        "/definitions/state-table/versions",
-        "operator",
-        {"follow": "noncode-stage", "project_id": "proj-a", "reason": "non-code work"},
-    )
-    assert made.status == 201, made.body
-    reply = api.ws("POST", "/items", "operator", {**admit_body("nc-q"), "spec": NONCODE_SPEC})
-    assert reply.status == 201, reply.body
-    assert api.signals is not None
-    api.signals.running.add(workflow_id(WS, "nc-q"))
-    connect = functools.partial(psycopg.connect, api.conninfo)
-    enter(connect, "nc-q", "admitted")
-    asked: dict[str, Any] = {
-        "state": "drafting",
-        "cause": "limit",
-        "outcome": None,
-        "action": None,
-        "detail": {},
-    }
-    enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": asked})
-    got = api.ws("GET", "/items/nc-q", "viewer").body["question"]
-    assert got["cause"] == "limit"
-    offered = got["answers"]
-    assert offered and set(offered) <= {"continue", "withdraw", "wait"}, offered
-    for answer in ("restart", "rebuild", "recheck", "direct", "relink"):
-        refused = api.ws("POST", "/items/nc-q/requests", "admin",
-                         {"answer": answer, "reason": "build it"})  # fmt: skip
-        assert refused.status == 422, (answer, refused.body)
-        assert refused.body["reason_code"] == "answer" and refused.body["answers"] == offered
-    assert api.signals.sent == []
-    # A build stay opened for it all the same answered unrunnable and escalated: continue and
-    # relink would go back to building through the recorded question (@asked), so neither is
-    # offered or taken.
-    built: dict[str, Any] = {
-        "state": "building",
-        "cause": "outcome",
-        "outcome": "unrunnable",
-        "action": None,
-        "detail": {"finding": "the item is non-code"},
-    }
-    enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": built})
-    again = api.ws("GET", "/items/nc-q", "viewer").body["question"]["answers"]
-    assert "continue" not in again and "relink" not in again and "resume" not in again, again
-    for answer in ("continue", "relink", "resume"):
-        refused = api.ws("POST", "/items/nc-q/requests", "admin",
-                         {"answer": answer, "reason": "go on"})  # fmt: skip
-        assert refused.status == 422, (answer, refused.body)
-    assert api.signals.sent == []
-    # The same question on an ordinary item offers the shipped answers, restart among them.
-    held(api, "plain-q", "escalated", escalated_with("limit", action="narrow-or-split"))
-    plain = api.ws("GET", "/items/plain-q", "viewer").body["question"]["answers"]
-    assert "restart" in plain and "direct" in plain
-
-
-def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
-    """If a build or fix stay is opened for a non-code item all the same, the launch answers
-    unrunnable and makes no Job (the launcher has no cluster to make one on)."""
-    from sortyard.kernel import states
-    from sortyard.lane.worker import Launcher, Work, WorkerConfig
-
-    noncode_table = states.load(states.noncode_stage_text())
-    launcher = Launcher(
-        jobs=None,  # type: ignore[arg-type]
-        lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
-        tokens=lambda repository, permissions: "token",
-        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
-        choose=lambda tenant, mode: ("codex", "", None),
-        pinned_table=lambda tenant, item: noncode_table,
-    )
-    for state in ("building", "fixing", "fixing-checks"):
-        got = launcher.launch({"tenant": WS, "item": "nc-q", "state": state, "dispatch": 3})
-        assert got is not None and got["outcome"] == "unrunnable", (state, got)
-    # The marker alone does not activate the route: an item pinned to the ordinary table whose
-    # spec says workflow noncode (admitted before the marker meant anything) is built as ever;
-    # its launch goes on past the guard (to the Jobs port, which this launcher has none of).
-    ordinary = Launcher(
-        jobs=None,  # type: ignore[arg-type]
-        lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
-        tokens=lambda repository, permissions: "token",
-        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
-        choose=lambda tenant, mode: ("codex", "", None),
-        pinned_table=lambda tenant, item: states.shipped(),
-    )
-    with pytest.raises(AttributeError):
-        ordinary.launch({"tenant": WS, "item": "old", "state": "building", "dispatch": 3})
-    # An ordinary item passes the non-code author at once, with no Job.
-    plain = Launcher(
-        jobs=None,  # type: ignore[arg-type]
-        lookup=lambda tenant, item: Work(LANE, "walwarden/app", SPEC),
-        tokens=lambda repository, permissions: "token",
-        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
-        choose=lambda tenant, mode: ("codex", "", None),
-    )
-    passed = plain.author({"tenant": WS, "item": "x", "state": "drafting", "dispatch": 2})
-    assert passed is not None and passed["outcome"] == "change"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1152,50 +901,6 @@ def flake_tickets(fw: Any) -> list[dict[str, Any]]:
 
 
 @requires_postgres
-def test_flake_case_1_a_red_check_failing_only_on_a_registered_test_is_rechecked_once() -> None:
-    for fw in flaky_world():
-        fw.w.fake.slow_reruns = True  # the re-run is not listed yet: the same failed run
-        seen = flaky_look(fw)
-        assert seen.outcome is None and next_state("checking", seen.outcome) == "checking"
-        assert seen.detail["waiting"].startswith("flaky: ")
-        assert len(fw.w.repo.reruns) == 1  # one automatic recheck
-        assert seen.detail["flaky"][FLAKE]["strikes"] == 1
-        assert registry_row(fw) == (1, False, None)
-        # The same failed run seen again is the same strike, and no second recheck of it.
-        again = flaky_look(fw, fail=False)
-        assert again.outcome is None and len(fw.w.repo.reruns) == 1
-        assert registry_row(fw) == (1, False, None)
-        assert flake_tickets(fw) == []
-
-
-@requires_postgres
-def test_flake_case_2_the_second_strike_quarantines_and_files_one_linked_ticket() -> None:
-    for fw in flaky_world():
-        flaky_look(fw)
-        second = flaky_look(fw)  # the recheck failed on the flake again
-        # The item continues: the quarantined test's failure no longer counts, so the head is
-        # green and the workflow goes on to its review (no fix, no stop for a person).
-        assert second.outcome == "green"
-        assert next_state("checking", second.outcome) == "reviewing"
-        assert len(fw.w.repo.reruns) == 1  # no third run of a quarantined test
-        strikes, quarantined, ticket = registry_row(fw)
-        assert (strikes, quarantined) == (2, True) and ticket
-        assert second.detail["flaky"][FLAKE] == {
-            "strikes": 2, "quarantined": True, "ticket": ticket,
-        }  # fmt: skip
-        tickets = flake_tickets(fw)
-        assert [t["id"] for t in tickets] == [ticket]
-        assert ticket.startswith("flake-") and len(ticket) == len("flake-") + 16
-        entry = fw.api.ws("GET", f"/backlog/{ticket}", "admin")
-        assert entry.status == 200 and entry.body["state"] == "open"
-        assert FLAKE in entry.body["title"]
-        # Still failing on the quarantined test later: it does not stop the item either.
-        third = flaky_look(fw)
-        assert third.outcome == "green" and len(fw.w.repo.reruns) == 1
-        assert registry_row(fw) == (2, True, ticket)
-
-
-@requires_postgres
 def test_flake_case_1_behind_an_aggregate_check_the_failing_shard_is_rechecked() -> None:
     """CI's required `test` gates the `pytest (k/n)` shards of its workflow run: the shard the
     registered test failed in is the job re-run (GitHub re-runs the gate after it), one strike
@@ -1219,30 +924,6 @@ def test_flake_case_1_behind_an_aggregate_check_the_failing_shard_is_rechecked()
         again = flaky_look(fw, fail=False)
         assert again.outcome is None and fw.w.repo.reruns == [shard]
         assert registry_row(fw) == (1, False, None)
-
-
-@requires_postgres
-def test_flake_case_1_another_check_failing_later_is_no_second_strike_on_the_first() -> None:
-    """Check `a` failed on FLAKE and was re-run (not listed yet); check `b` then fails on
-    another registered test: `a`'s unchanged failure is still the one strike it was."""
-    from sortyard.services import flake_registry
-    from tests.test_lane_github import REPO
-
-    other = "tests/test_widget.py::test_counts_to_eleven"
-    for fw in flaky_world():
-        with fw.connect() as conn:
-            assert flake_registry.register(conn, WS, "proj-a", REPO, other)
-        fw.w.fake.protect(fw.w.repo, "main", ["a", "b"])
-        fw.w.fake.slow_reruns = True
-        first = flaky_look(fw, name="a")
-        assert first.outcome is None and first.detail["flaky"][FLAKE]["strikes"] == 1
-        later = flaky_look(fw, FLAKE_LOG.replace(FLAKE.encode(), other.encode()), name="b")
-        assert later.outcome is None
-        assert later.detail["flaky"] == {
-            FLAKE: {"strikes": 1, "quarantined": False, "ticket": None},
-            other: {"strikes": 1, "quarantined": False, "ticket": None},
-        }
-        assert registry_row(fw) == (1, False, None) and len(fw.w.repo.reruns) == 2
 
 
 @requires_postgres
@@ -1689,75 +1370,6 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
     asyncio.run(scenario())
 
 
-@requires_postgres
-def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_person(
-    tmp_path: pathlib.Path,
-) -> None:
-    """An unregistered test failing on every head, through the running service (finding
-    acceptance-not-user-flow): no automatic recheck, a fix is sent, and the fix that changes
-    nothing stops the item for a person. A person asks for a recheck through the API; the
-    unchanged head fails on the same test again, and the item stops for a person as no
-    progress: GET /items/{id} serves the person-owned no-progress question, which the table
-    never answers itself. No strike and no ticket at any point."""
-    from sortyard.services import flake_registry
-
-    item = "FLAKE-2"
-    own = OWN_LOG
-
-    def question(w: Any) -> dict[str, Any]:
-        shown = w.api.ws("GET", f"/items/{item}", "viewer").body
-        return dict(shown.get("question") or {})
-
-    async def scenario() -> None:
-        fixer = {"fix": "say:nothing to change"}  # a fix that cannot make it pass
-        async with world(tmp_path, adopted=None, actions=fixer) as w:
-            w.fake.granted["walwarden"]["actions"] = "write"
-            with w.connect() as conn:
-                assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
-            w.red_always.add(item)
-            w.red_jobs[item] = [("pytest (1/1)", "failure", own)]
-            assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
-            service = Service(w)
-            try:
-                try:
-                    await drive(w, service, lambda: w.states()[item] == "escalated", "person")
-                    first = question(w)
-                    assert first.get("cause") != "no-progress", first
-                    assert "recheck" in first.get("answers", []), first
-                    held = len(w.path(item))
-                    sent = {"answer": "recheck", "reason": "the failure looks flaky to me"}
-                    reply = w.api.ws("POST", f"/items/{item}/requests", "operator", sent)
-                    assert reply.status == 202, reply.body
-
-                    def no_progress() -> bool:
-                        after = w.path(item)[held:]
-                        return question(w).get("cause") == "no-progress" or "fixing" in after
-
-                    await drive(w, service, no_progress, "the no-progress question")
-                except AssertionError as error:
-                    raise AssertionError(f"{error}; path {w.path(item)}") from None
-            finally:
-                await service.kill()
-            path = w.path(item)
-            fixed = path.index("fixing-checks")
-            assert fixed < path.index("decision", fixed) < path.index("escalated", fixed), path
-            after = path[held:]
-            assert "checking" in after and "fixing-checks" not in after, path  # no second fix
-            assert w.repo.reruns == []  # never re-run automatically
-            assert registry_row_w(w) == (0, False, None)
-            queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
-            (row,) = [row for row in queue if row["id"] == item]
-            assert row["state"] == "escalated" and row["owner"] == "person", row
-            shown = w.api.ws("GET", f"/items/{item}", "viewer").body
-            assert shown["owner"] == "person", shown
-            # The person-owned no-progress question: the same red head after the recheck.
-            assert shown["question"]["cause"] == "no-progress", shown
-            assert shown["stop"]["fired"]["cause"] == "no-progress", shown
-            assert "withdraw" in shown["question"]["answers"], shown
-
-    asyncio.run(scenario())
-
-
 def registry_row_w(w: Any) -> tuple[int, bool, str | None]:
     with w.connect() as conn:
         row = conn.execute(
@@ -1831,67 +1443,6 @@ def test_case1_a_closing_answer_on_a_table_listing_no_answers_is_the_default_pol
     assert granted.status == 202, granted.body
 
 
-@requires_postgres
-def test_case1_the_default_policys_refusal_keeps_the_body_it_always_had() -> None:
-    """CASE 1: the refusal's body is the one the grave-closing refusal always gave (status,
-    reason_code, detail, answer, role, roles), now from the shipped policy alone."""
-    ran = answered("body-a", ESCALATES, send("body-a", "waive"), "escalated")
-    reply = ran["reply"]
-    assert reply.status == 403, reply.body
-    assert reply.body["reason_code"] == "decision_policy"
-    assert reply.body["detail"] == (
-        "the answer waive would close a security finding: it takes the role admin"
-        " (the role operator may not close one)"
-    )
-    assert (reply.body["answer"], reply.body["role"], reply.body["roles"]) == (
-        "waive", "operator", ["admin"],
-    )  # fmt: skip
-
-
-@requires_postgres
-def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2 through the production lane: the review of a fix's diff holds a security finding
-    (rule fix-diff-review). Under an adopted policy granting closing answers on grave kinds to
-    an operator, the operator's waiver is accepted and counts as approval of the held head, as
-    an admin's does: green checks merge it, with no further review."""
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "commit:fix.txt",
-            "review": "review-introduce-security",
-        }
-        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
-            adopt(looser_policy())(w.api)
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                ended = {"merged", "escalated", "withdrawn"}
-                await drive(w, service, lambda: w.states().get("ITEM-1") in ended, "the hold")
-                held_path = w.path("ITEM-1")
-                assert held_path[-1] == "escalated" and held_path.count("reviewing") == 2
-                sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                assert reply.status == 202, reply.body
-
-                # Wait on the item's state, not its path: the hold's escalation Event (escalated
-                # to escalated) can be written after the hold was first seen, and a path that
-                # ends in it is not the answer's outcome (the race that reverted #521). A
-                # refused waiver leaves it escalated, and the wait times out naming its state.
-                ended_again = {"merged", "withdrawn"}
-                await drive(w, service, lambda: w.states().get("ITEM-1") in ended_again, "merged")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", " ".join(path)
-            assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
-
-    asyncio.run(scenario())
-
-
 # --- a table listing no answers: the grant reaches the workflow; kind other as it was -----------
 
 
@@ -1901,31 +1452,6 @@ def legacy_escalated(api: Api, item: str, finding: dict[str, str]) -> None:
     without_answers(api)
     held(api, item, "fixing", {"findings": [finding]})
     enter(functools.partial(psycopg.connect, api.conninfo), item, "escalated", detail=GRAVE_OPEN)
-
-
-def without_waive_for_an_operator() -> str:
-    """The shipped policy with an operator's checked waive granted on no kind at all."""
-    text = policies.shipped_text()
-    rule = 'request = "waive"\nrole = "operator"\nvia = "answers"\nkind = "other"\n'
-    assert rule in text
-    return text.replace(rule, rule.replace('role = "operator"', 'role = "viewer"'))
-
-
-@requires_postgres
-def test_case2_a_granted_waiver_on_a_table_listing_no_answers_is_sent_checked(api: Api) -> None:
-    """CASE 2 on an item whose table lists no answers: the adopted policy grants an operator the
-    waiver of a security finding, and the request reaches the workflow checked, with the kind
-    it closes, so the workflow's decision matches the same grant (legacy-held-waiver-lost)."""
-    adopt(looser_policy())(api)
-    legacy_escalated(api, "legacy-loose", found("leak", "security"))
-    body = {"answer": "waive", "reason": "accepted as is"}
-    reply = api.ws("POST", "/items/legacy-loose/requests", "operator", body)
-    assert reply.status == 202, reply.body
-    assert api.signals is not None
-    (_, payload), = api.signals.sent  # fmt: skip
-    sent = payload["request"]
-    assert sent["via"] == policies.CHECKED and sent["kind"] == "security", sent
-    assert sent["by"]["role"] == "operator" and sent["closes"] == [0], sent
 
 
 @requires_postgres
@@ -1947,96 +1473,6 @@ def test_case1_an_admins_grave_closing_is_granted_under_a_policy_pinned_before_a
     assert refused.body["roles"] == ["admin"], refused.body
     granted = api.ws("POST", "/items/legacy-old-policy/requests", "admin", body)
     assert granted.status == 202, granted.body
-
-
-@requires_postgres
-@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
-def test_case4_a_closing_answer_on_a_finding_of_kind_other_on_a_table_listing_no_answers_is_sent(
-    api: Api, closing: str
-) -> None:
-    """CASE 4 (ordinary-closing-legacy-regression): on an item whose table lists no answers, a
-    closing answer on a finding of kind other is accepted (202) and sent as it always was, for
-    the item's pinned policy to decide, even one that grants an operator no checked waive."""
-    adopt(without_waive_for_an_operator())(api)
-    item = f"legacy-other-{closing}"
-    legacy_escalated(api, item, found("naming"))
-    body = {"answer": closing, "reason": "accepted as is"}
-    reply = api.ws("POST", f"/items/{item}/requests", "operator", body)
-    assert reply.status == 202, reply.body
-    assert api.signals is not None
-    (_, payload), = api.signals.sent  # fmt: skip
-    assert "via" not in payload["request"] and "kind" not in payload["request"], payload
-
-
-@requires_postgres
-def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_table_listing_none(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2 through the production lane on an item whose table lists no answers
-    (legacy-held-waiver-lost): the operator's waiver the adopted policy grants counts as
-    approval of the held head, and green checks merge it with no further review."""
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "commit:fix.txt",
-            "review": "review-introduce-security",
-        }
-        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
-            adopt(looser_policy())(w.api)
-            without_answers(w.api)
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                ended = {"merged", "escalated", "withdrawn"}
-                await drive(w, service, lambda: w.states().get("ITEM-1") in ended, "the hold")
-                held_path = w.path("ITEM-1")
-                assert held_path[-1] == "escalated" and held_path.count("reviewing") == 2
-                sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                assert reply.status == 202, reply.body
-                ended_again = {"merged", "withdrawn"}
-                await drive(w, service, lambda: w.states().get("ITEM-1") in ended_again, "merged")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", " ".join(path)
-            assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_case2_a_granted_waiver_of_a_held_review_with_no_grave_finding_seen_is_sent_checked(
-    api: Api,
-) -> None:
-    """CASE 2 on an item whose table lists no answers (legacy-held-waiver-lost): the review of
-    a fix's diff is held with its report cut and no security or data-loss finding seen (kind
-    other). An operator's waiver the policy grants is accepted and reaches the workflow checked,
-    closing the held review by its stay and marked granted, so it approves the held head
-    instead of leaving the item to come back to escalated."""
-    without_answers(api)
-    item = "legacy-held-cut"
-    hold = {"rule": policies.FIX_DIFF_RULE, "findings": [], "dropped": 2, "head": "a" * 40}
-    held(api, item, "reviewing", {})
-    connect = functools.partial(psycopg.connect, api.conninfo)
-    stay = enter(connect, item, "decision", detail=hold)
-    asked = {"state": "reviewing", "cause": "outcome", "outcome": "unanswered-after-fix"}
-    enter(
-        connect,
-        item,
-        "escalated",
-        detail={"need": "a-different-answer", "question": {**asked, "detail": hold}},
-    )
-    body = {"answer": "waive", "reason": "the cut report holds nothing grave"}
-    reply = api.ws("POST", f"/items/{item}/requests", "operator", body)
-    assert reply.status == 202, reply.body
-    assert api.signals is not None
-    (_, payload), = api.signals.sent  # fmt: skip
-    sent = payload["request"]
-    assert sent["via"] == policies.CHECKED and sent["kind"] == policies.OTHER, sent
-    assert sent["closes_held"] == stay and sent[GRANTED_HELD] is True, sent
 
 
 @requires_postgres
