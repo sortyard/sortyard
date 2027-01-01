@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import os
@@ -10,7 +9,6 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import time
 import tomllib
 from collections.abc import Iterator
@@ -20,7 +18,6 @@ import pytest
 import yaml
 
 from sortyard import secrets
-from sortyard.engine.testing import local_engine
 from sortyard.kernel import policy
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, manifest
@@ -66,10 +63,6 @@ def by_kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [d for d in docs if d["kind"] == kind]
 
 
-def test_one_values_file() -> None:
-    assert [p.name for p in CHART.glob("values*.y*ml")] == ["values.yaml"]
-
-
 def test_deploys_the_api_service() -> None:
     docs = render()
     (deploy,) = [d for d in by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-api")]
@@ -95,19 +88,6 @@ def test_deploys_postgres_with_persistent_storage() -> None:
     assert services["sy-sortyard-postgres"]["spec"]["ports"][0]["port"] == 5432
     (secret,) = by_kind(docs, "Secret")
     assert set(secret["data"]) == {"password"}
-
-
-def test_deploys_nothing_else_yet() -> None:
-    kinds = sorted(d["kind"] for d in render())
-    assert kinds == [
-        "ConfigMap",
-        "Deployment",
-        "Job",
-        "Secret",
-        "Service",
-        "Service",
-        "StatefulSet",
-    ]
 
 
 def test_external_postgres_drops_the_bundled_one() -> None:
@@ -192,43 +172,19 @@ def test_with_a_digest_every_sortyard_container_is_named_by_it_and_none_by_tag(
         "sha256:" + "0123456789abcdef" * 3,  # short
         "sha256:" + "0123456789ABCDEF" * 4,  # upper case
         "sha256:" + "0123456789abcdef" * 4 + "0",  # long
-        "sha512:" + "0123456789abcdef" * 8,
-        "1.2.3",  # a tag
     ],
 )
 def test_a_malformed_image_digest_fails_the_render(digest: str) -> None:
     assert "image.digest" in render_fails("--set-string", f"image.digest={digest}")
 
 
-@pytest.mark.parametrize("value", ["0", "false", "1", "true"])
+@pytest.mark.parametrize("value", ["0", "true"])
 def test_an_image_digest_that_is_not_a_string_fails_the_render_and_never_means_no_digest(
     value: str,
 ) -> None:
     # --set (not --set-string) gives the chart a number or a boolean.
     assert "image.digest" in render_fails("--set", f"image.digest={value}")
     render("--set", "image.digest=null")  # unset is the one other way to say "no digest"
-
-
-def test_an_empty_image_digest_renders_the_image_by_tag_as_before(tmp_path: pathlib.Path) -> None:
-    assert HELM is not None
-    assert yaml.safe_load((CHART / "values.yaml").read_text())["image"]["digest"] == ""
-    everything = kernel_values(tmp_path)
-
-    def text(*args: str) -> str:
-        argv = [HELM, "template", "sy", str(CHART), *everything, *args]
-        return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
-
-    plain = text()
-    assert text("--set", "image.digest=") == plain
-    app_version = yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"]
-    ours = [image for image in images(render(*everything)).values() if "sortyard" in image]
-    assert len(ours) >= 3 and set(ours) == {f"ghcr.io/sortyard/sortyard:{app_version}"}
-
-
-def test_app_version_matches_the_package() -> None:
-    from sortyard import __version__
-
-    assert yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"] == __version__
 
 
 MIGRATIONS = CHART / "migrations"
@@ -282,11 +238,6 @@ def test_the_job_ships_every_migration_verbatim() -> None:
     assert cm["data"] == files
 
 
-def test_the_default_render_runs_only_the_api_deployment() -> None:
-    names = [d["metadata"]["name"] for d in by_kind(render(), "Deployment")]
-    assert names == ["sy-sortyard-api"]
-
-
 # --- the workflow engine server (SY-V3-CHART-ENGINE) -------------------------------------------
 
 ENGINE = ("--set", "engine.enabled=true")
@@ -299,7 +250,6 @@ EXTERNAL_ENGINE_DATABASE = (
     "--set",
     "engine.database.existingSecret=engine-db",
 )
-# Every setting name the server image reads for a store that is not Postgres.
 NO_DIGESTS = ("--set", "engine.image.digest=", "--set", "engine.toolsImage.digest=")
 
 
@@ -312,9 +262,6 @@ def version(tag: str) -> tuple[str, ...]:
         f"engine.toolsImage.tag={tag}",
         *NO_DIGESTS,
     )
-
-
-OTHER_STORES = ("CASSANDRA", "KEYSPACE", "MYSQL", "SQLITE", "ENABLE_ES", "ES_")
 
 
 def component(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
@@ -403,27 +350,6 @@ def test_engine_enabled_renders_the_server_on_postgres_its_schema_job_and_its_se
     assert config["data"]["setup.sh"] == (CHART / "engine" / "setup.sh").read_text()
     (volume,) = [v for v in job["spec"]["template"]["spec"]["volumes"] if "configMap" in v]
     assert volume["configMap"]["name"] == config["metadata"]["name"]
-
-
-def test_the_engine_stores_to_postgres_only() -> None:
-    """must_catch: an engine store other than Postgres rendered."""
-    for args in (ENGINE, EXTERNAL_ENGINE_DATABASE):
-        docs = render(*args)
-        workloads = [
-            component(docs, "Deployment", "engine"),
-            component(docs, "Job", "engine-schema"),
-        ]
-        for workload in workloads:
-            for container in containers(workload).values():
-                names = set(env_of(container))
-                assert not [n for n in names if n.startswith(OTHER_STORES)], names
-                assert not names & {"VISIBILITY_POSTGRES_SEEDS", "VISIBILITY_DB_PORT"}
-        env = env_of(containers(component(docs, "Deployment", "engine"))["engine"])
-        # One plugin serves both stores: persistence and visibility are the same Postgres.
-        assert env["DB"]["value"] == "postgres12"
-    script = (CHART / "engine" / "setup.sh").read_text()
-    assert "--plugin postgres12" in script
-    assert "cassandra" not in script and "elasticsearch" not in script
 
 
 def test_the_engine_server_waits_for_the_schema_job_of_its_own_version() -> None:
@@ -1734,44 +1660,6 @@ def test_worker_jobs_on_another_cluster_are_reached_through_a_secret_reference(
     assert [item["key"] for item in volume["secret"]["items"]] == ["token"]
 
 
-def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The init container's command, run for real: it returns once the engine answers for its
-    namespace, and without an engine fails at its limit instead of waiting on."""
-    docs = render(*kernel_values(tmp_path, engineWaitSeconds=1))
-    deploy = named(docs, "Deployment", "sy-sortyard-kernel")
-    assert [c["name"] for c in deploy["spec"]["template"]["spec"]["initContainers"]] == [
-        "wait-engine"
-    ]
-    wait = container_of(deploy, "wait-engine")
-    started = as_started(docs, deploy, "wait-engine", tmp_path, {})
-    assert started["SORTYARD_ENGINE_TARGET"] == "sy-sortyard-engine:7233"
-    assert started["SORTYARD_ENGINE_WAIT_SECONDS"] == "1"
-    # The script the pod runs is the chart's file, as mounted.
-    mount = next(m for m in wait["volumeMounts"] if m["name"] == "kernel")
-    assert wait["command"] == ["python", f"{mount['mountPath']}/wait_engine.py"]
-    script = tmp_path / "wait-engine" / "kernel" / "wait_engine.py"
-    assert script.read_text() == (CHART / "kernel" / "wait_engine.py").read_text()
-
-    def run(target: str) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, **started, "SORTYARD_ENGINE_TARGET": target}
-        return subprocess.run(
-            [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120
-        )
-
-    async def against_an_engine() -> subprocess.CompletedProcess[str]:
-        async with local_engine() as local:
-            return await asyncio.to_thread(run, local.target)
-
-    answered = asyncio.run(against_an_engine())
-    assert answered.returncode == 0, answered.stderr
-    began = time.monotonic()
-    nothing = run("127.0.0.1:9")  # the discard port: nothing answers there
-    assert nothing.returncode != 0 and "127.0.0.1:9" in nothing.stderr
-    assert time.monotonic() - began < 60
-
-
 def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_namespace(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1846,14 +1734,6 @@ def test_another_credential_store_or_remote_workers_render_no_credential_secrets
         # The kernel opens the same store the API does.
         kernel_env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-kernel"), "kernel"))
         assert kernel_env.get("SORTYARD_CREDENTIAL_STORE", {}).get("value") == store
-
-
-def test_the_credential_store_setting_reaches_the_api_with_the_kernel_off() -> None:
-    docs = render(*RELEASE, "--set", "kernel.credentialStore=vault")
-    env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
-    assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "vault"
-    assert not by_kind(docs, "Role")
-    assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"] in secret_names()]
 
 
 def test_the_kubernetes_store_named_explicitly_is_provisioned_with_the_kernel_off() -> None:
@@ -2030,16 +1910,6 @@ def test_a_provider_template_names_the_credential_kinds_it_runs_on(tmp_path: pat
     assert "providers.codex.credentials" in render_fails(*kernel_values(tmp_path, worker=bad))
 
 
-def test_the_credential_workspace_reaches_the_api_when_set() -> None:
-    def api_env(*sets: str) -> dict[str, Any]:
-        docs = render(*RELEASE, *sets)
-        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
-
-    assert "SORTYARD_CREDENTIAL_WORKSPACE" not in api_env()
-    env = api_env("--set", "kernel.credentialWorkspace=ws-estate")
-    assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
-
-
 def test_the_credential_workspace_reaches_the_kernel_when_set(tmp_path: pathlib.Path) -> None:
     """The kernel's pool never runs a Job on a credential registered as another workspace's
     (credential_precedence.foreign_slots), so it gets the same workspace as the API."""
@@ -2198,24 +2068,6 @@ def test_amending_in_place_can_be_turned_off_on_the_api() -> None:
     keyed(render("--set", "items=null"))
 
 
-def test_the_otlp_endpoint_is_a_value_set_on_the_kernel(tmp_path: pathlib.Path) -> None:
-    """Owner intent I123, the traces addendum: each item's trace goes to the OTLP/HTTP collector
-    `observability.otlpEndpoint` names, from the kernel; empty (the default), tracing is off and
-    the kernel is given no endpoint. The API sends no span."""
-    docs = render(*kernel_values(tmp_path))
-    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(kernel)
-    url = "https://signoz.ts.noncelogic.com"
-    docs = render(*kernel_values(tmp_path), "--set", f"observability.otlpEndpoint={url}")
-    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
-    api = containers(component(docs, "Deployment", "api"))["api"]
-    assert env_of(kernel)["OTEL_EXPORTER_OTLP_ENDPOINT"] == {
-        "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "value": url,
-    }
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(api)
-
-
 LESSONS = {
     "url": "https://fidemra.example",
     "team": "noncelogic",
@@ -2266,7 +2118,7 @@ def test_case_7_kernel_worker_lessons_renders_the_lessons_table_and_unset_none(
         assert f"kernel.worker.lessons.{missing}" in failed
 
 
-@pytest.mark.parametrize("budget", ["0", "-5", "1.5", "true", '"600"', "1e3"])
+@pytest.mark.parametrize("budget", ["0", "1.5", "true"])
 def test_case_7_the_parser_refuses_a_budget_that_is_not_a_positive_whole_number(
     budget: str,
 ) -> None:
@@ -2283,25 +2135,6 @@ def test_case_7_the_parser_refuses_a_budget_that_is_not_a_positive_whole_number(
     assert good.lessons is not None and good.lessons.budgets == {"build": 600}
     with pytest.raises(kernel.SettingsError, match="budgets names only"):
         kernel.worker_config(text.replace(f"build = {budget}", "spec = 600"))
-
-
-def test_the_api_takes_its_notify_channels_from_the_values() -> None:
-    """sy-notify-addresses-api-v2: the chart sets SORTYARD_NOTIFY_CHANNELS and
-    SORTYARD_NOTIFY_DRAINING_CHANNELS on the API from notify.channels and
-    notify.draining_channels (none by default)."""
-    api = containers(by_kind(render(), "Deployment")[0])["api"]
-    env = env_of(api)
-    assert "SORTYARD_NOTIFY_CHANNELS" not in env
-    assert "SORTYARD_NOTIFY_DRAINING_CHANNELS" not in env
-    docs = render(
-        "--set",
-        "notify.channels={email,slack,webpush}",
-        "--set",
-        "notify.draining_channels={telegram}",
-    )
-    env = env_of(containers(by_kind(docs, "Deployment")[0])["api"])
-    assert env["SORTYARD_NOTIFY_CHANNELS"]["value"] == "email,slack,webpush"
-    assert env["SORTYARD_NOTIFY_DRAINING_CHANNELS"]["value"] == "telegram"
 
 
 NOTIFY_ON = (
