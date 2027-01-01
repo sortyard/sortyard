@@ -43,7 +43,7 @@ from sortyard.lane.worker import item_label
 from sortyard.services import kernel
 from sortyard.services.check_output import CheckOutput
 from tests.api_harness import ITEM, WS
-from tests.fake_github import APP_ID, PEM, FakePull
+from tests.fake_github import APP_ID, PEM, FakePull, Seen
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.runtime_harness import OTHER_REPO, REPO, Service, World, drive, world
@@ -874,6 +874,54 @@ def test_an_item_that_has_pushed_keeps_exactly_the_branch_its_latest_push_record
 
 def in_checking_with_its_pull_request(w: World, item: str) -> bool:
     return w.states()[item] == "checking" and bool(w.repo.pulls)
+
+
+ENSURE_MINT = {"pull_requests": "write", "contents": "read"}  # what `ensure_pull` asks for
+
+
+@requires_postgres
+def test_a_closed_pull_request_that_a_person_reopens_meanwhile_is_not_opened_twice(
+    tmp_path: pathlib.Path,
+) -> None:
+    """must_allow (SY-V3-CLOSED-PULL): the pass's look finds the pull request closed, and a
+    person reopens it before `ensure_pull` reads the branch again. That read finds it open:
+    no pull request is created, and the item merges the one the person reopened."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.ci_held = True
+            assert w.admit("R").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: in_checking_with_its_pull_request(w, "R"), "R")
+                (pull,) = w.repo.pulls
+                w.fake.close(w.repo, pull)
+                reopened: list[Seen] = []
+
+                def person(request: Seen) -> None:
+                    # Between the look (which read it closed) and `ensure_pull`'s own read:
+                    # its token is minted after the look and before that read.
+                    minting = request.operation == "apps/create-installation-access-token"
+                    if minting and request.body.get("permissions") == ENSURE_MINT and not pull.open:
+                        w.fake.reopen(w.repo, pull)
+                        reopened.append(request)
+
+                w.fake.arriving = person
+                creates = len(w.fake.seen("pulls/create"))
+                await service.run_pass()
+                w.fake.arriving = None
+                assert len(reopened) == 1  # the pass did go to open one, and found it reopened
+                assert len(w.fake.seen("pulls/create")) == creates  # not even an attempt
+                assert w.states()["R"] == "checking"
+                w.ci_held = False
+                await drive(w, service, lambda: all_merged(w, 1), "R merged")
+            finally:
+                await service.kill()
+            assert w.path("R") == HAPPY
+            assert w.repo.pulls == [pull] and pull.merged
+            w.verify()
+
+    asyncio.run(scenario())
 
 
 @requires_postgres

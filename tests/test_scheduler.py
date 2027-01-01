@@ -534,3 +534,25 @@ def test_case_2_among_now_items_and_among_the_rest_the_order_is_held_first_then_
         *("N-HELD", "N-OLD", "N-NEW"),  # 'now': the one held on first, then position
         *("R-HELD", "N-WAITER", "R-OLD", "R-WAITER"),  # the rest: the same rule
     ]
+
+
+@requires_postgres
+def test_case_3_a_now_item_whose_blockers_are_unmerged_is_not_dispatched(
+    connect: Connect,
+) -> None:
+    """CASE 3: a 'now' item blocked by an unmerged item is not dispatched; the slot goes to
+    the ready routine item, and the 'now' item goes once its blocker merges."""
+    scheduler = Scheduler(connect, LANES)
+    _hold_both_slots(connect, scheduler)
+    queued(connect, "BLOCKER")
+    queued_with(connect, "URGENT", NOW, blocked_by=("BLOCKER",))
+    queued_with(connect, "ROUTINE", LATER)
+    enter(connect, "BUSY-1", "merged")
+    assert [ask(scheduler, item) for item in ("URGENT", "ROUTINE")] == [False, False]
+    assert ask(scheduler, "BLOCKER")  # held on by URGENT, the first ready one
+    enter(connect, "BLOCKER", "preflight")
+    enter(connect, "BUSY-2", "merged")
+    assert [ask(scheduler, item) for item in ("URGENT", "ROUTINE")] == [False, True]
+    enter(connect, "ROUTINE", "preflight")
+    enter(connect, "BLOCKER", "merged")
+    assert ask(scheduler, "URGENT")

@@ -44,6 +44,7 @@ from sortyard.lane.retry import Policy
 from sortyard.services.check_output import CheckOutput
 from tests import runtime_harness
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, Fault, serving
+from tests.kernel_db import database
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.verify_table import verify_table
@@ -332,6 +333,52 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert conflicted["detail"]["finding"] != red["detail"]["finding"]
         assert conflicted["detail"]["red_checks"] == ["pr-tests"]
         assert "failed" not in conflicted["detail"] and pull.updates == 1
+
+
+def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() -> None:
+    """A repository whose base branch has no protection: every check run of the head counts,
+    and there must be one; checks the lane names are the ones that count instead."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        checking = call("checking")
+        pull = w.open()
+        # No check has reported: nothing to call green.
+        assert ci(checking) is None
+        w.fake.check(w.repo, pull.head, "test")
+        w.fake.check(w.repo, pull.head, "docs", None)
+        assert ci(checking) is None
+        w.fake.check(w.repo, pull.head, "docs")
+        green = ci(checking)
+        assert green is not None and green["outcome"] == "green"
+        assert green["detail"]["checks"] == ["docs", "test"]
+        # None configured: the names are GitHub's, and the detail says so (listItemRuns
+        # withholds them).
+        assert green["detail"]["checks_configured"] is False
+        w.fake.check(w.repo, pull.head, "docs", "failure")
+        red = ci(checking)
+        assert red is not None and (red["outcome"], red["detail"]["failed"]) == ("red", ["docs"])
+        assert red["detail"]["checks_configured"] is False
+        # A pull request against another base than the item's is not this item's change.
+        other = CiAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
+        assert other(checking) is None and "main" in other.observe(checking).detail["waiting"]
+
+        # The lane names the checks: one that has not reported is waited for although every
+        # run there is has passed, and a run that is not named does not count.
+        w.checks = ("build", "test")
+        w.fake.check(w.repo, pull.head, "docs")
+        assert ci(checking) is None
+        w.fake.check(w.repo, pull.head, "build")
+        w.fake.check(w.repo, pull.head, "docs", "failure")
+        named = ci(checking)
+        assert named is not None and named["outcome"] == "green"
+        assert named["detail"]["checks"] == ["build", "test"]
+        assert named["detail"]["checks_configured"] is True
+        # The lane says the repository runs no checks on a pull request: green at once.
+        w.checks = ()
+        bare = w.open("ITEM-2")
+        none = ci(call("checking", item="ITEM-2"))
+        assert none is not None and none["outcome"] == "green" and none["detail"]["checks"] == []
+        assert none["detail"]["head"] == bare.head and not w.repo.runs.get(bare.head)
 
 
 def test_the_latest_run_of_a_check_is_the_one_that_counts() -> None:
@@ -794,6 +841,33 @@ def red_world(
     for n, name in enumerate(names):
         w.fake.check(w.repo, head, name, "failure", **(first if first and n < 5 else more))
     return CiAdapter(w.port, w.target_of), head
+
+
+@requires_postgres
+def test_a_kept_read_is_not_given_once_the_installation_no_longer_reads_actions() -> None:
+    """A run's kept read is private Actions output: once the installation's Actions access is
+    revoked, neither the client that read it nor a restarted one gives it, and none reads it."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and "test_db" in json.dumps(red["detail"]["output"])
+            del w.fake.granted["walwarden"]["actions"]
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            for again in (
+                ci(call("checking")),
+                CiAdapter(restarted, w.target_of)(call("checking")),
+            ):
+                assert again is not None and again["outcome"] == "red"
+                (entry,) = again["detail"]["output"]["checks"]
+                assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+                assert "test_db" not in json.dumps(again["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
 def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_again() -> None:
