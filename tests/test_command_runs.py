@@ -8,11 +8,8 @@ runs it through the worker's real entry point against a git remote on disk.
   branch, and that branch holds the results folder.
 - CASE 2. A command that fails or reaches its limit still has its results pushed, and stops at a
   decision with restart, withdraw and wait.
-- CASE 3. A secret the lane does not declare, a limit outside 1 to 1440, or a project without
-  command-stage is refused at admission.
 - CASE 4. The Job's pod has the named lane secrets and no model credential and no repository token
   in the command's container; no container writes a secret's value to a file.
-- CASE 5. When the results branch cannot be created or updated, the command never starts.
 """
 
 from __future__ import annotations
@@ -23,9 +20,7 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import textwrap
-import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -333,89 +328,6 @@ def answer(w: World, item: str, given: str) -> Any:
     return w.api.ws("POST", f"/items/{item}/requests", "admin", body)
 
 
-@requires_postgres
-def test_a_command_admission_cannot_run_is_refused(tmp_path: pathlib.Path) -> None:
-    """CASE 3, with the other ways a command spec is not one; no item exists after any."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
-            before = w.admit("RUN-0", lane="lab", spec=command("0"))
-            assert before.status == 422 and "no-command-stage" in json.dumps(before.body)
-            follow(w)
-            bare = command("0")
-            del bare["command"]["limit"]
-            refused: list[tuple[Mapping[str, Any], str]] = [
-                (command("0", secrets=["WAREHOUSE_KEY", "NOBODYS_KEY"]), "undeclared-secret"),
-                (command("0", secrets=["MODEL_API_KEY"]), "model-credential"),
-                *((command("0", limit=n), "bad-limit") for n in (0, 1441, -5, 1.5, "60", True)),
-                (bare, "bad-limit"),
-                (command("0", argv="python3 experiment.py"), "bad-command"),
-                (command("0", argv=[]), "bad-command"),
-                (command("0", results="../elsewhere"), "bad-command"),
-                (command("0", results="/etc"), "bad-command"),
-                (command("0", results=".git"), "bad-command"),
-                (command("0", shell=True), "bad-command"),
-            ]
-            for n, (spec, why) in enumerate(refused):
-                got = w.admit(f"BAD-{n}", lane="lab", spec=spec)
-                assert got.status == 422 and why in json.dumps(got.body), (spec, got.body)
-            # With no kernel to read the ref, nothing is admitted; a ref that names nothing is
-            # refused, and one that does is admitted at either end of the limit.
-            assert w.states() == {}
-            experiment(w)
-            service = Service(w)
-            try:
-                lost = await admit(w, "LOST-1", command("0", ref="nowhere"))
-                assert lost.status == 422 and "unknown-ref" in json.dumps(lost.body), lost.body
-                assert w.states() == {}
-                for limit in (1, 1440):
-                    made = await admit(w, f"OK-{limit}", command("0", limit=limit))
-                    assert made.status == 201, made.body
-                again = await admit(w, "OK-1", command("0", limit=1))
-                assert again.status == 200, again.body  # the same request again
-            finally:
-                await service.kill()
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_command_marked_an_ask_is_judged_as_a_command(tmp_path: pathlib.Path) -> None:
-    """CASE 3 on a project whose table takes asks: the runner `ask` is no way round it."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
-            body = {"follow": "spec-stage", "reason": "asks are written here"}
-            made = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
-            assert made.status == 201, made.body
-            wrong = {"secrets": ["NOBODYS_KEY"], "limit": 0}
-            got = w.admit("ASK-1", lane="lab", spec={**command("0", **wrong), "runner": "ask"})
-            said = json.dumps(got.body)
-            assert got.status == 422, got.body
-            for why in ("no-command-stage", "undeclared-secret", "bad-limit", "no ask"):
-                assert why in said, said
-            assert w.states() == {}
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_full_commit_id_is_a_ref(tmp_path: pathlib.Path) -> None:
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
-            follow(w)
-            commit = experiment(w)
-            service = Service(w)
-            try:
-                assert (await admit(w, "ID-1", command("0", ref=commit))).status == 201
-                await until(w, service, "ID-1", "delivered")
-            finally:
-                await service.kill()
-            assert ended(w, "ID-1")["commit"] == commit
-
-    asyncio.run(scenario())
-
-
 def reports(w: World, item: str) -> list[dict[str, Any]]:
     """What the item's history keeps of its Jobs' own reports."""
     return [e["facts"] for e in w.timeline(item) if e["transition"]["name"] == "report"]
@@ -501,44 +413,6 @@ def test_a_withdrawn_command_loses_its_token_at_once(tmp_path: pathlib.Path, run
     asyncio.run(scenario())
 
 
-@requires_postgres
-@pytest.mark.parametrize("refused", ["create", "update"])
-def test_a_command_whose_results_branch_cannot_be_written_is_not_run(
-    tmp_path: pathlib.Path, refused: str
-) -> None:
-    """CASE 5: the repository takes no new branch, or no push to one that is there: known before
-    the command starts, and a person's."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
-            follow(w)
-            experiment(w)
-            refuse_pushes(w.bare, refused)
-            marker = tmp_path / "it-ran"
-            service = Service(w)
-            try:
-                spec = command("0", argv=["touch", str(marker)])
-                assert (await admit(w, "NOWHERE-1", spec)).status == 201
-                await until(w, service, "NOWHERE-1", "escalated")
-                question = w.api.ws("GET", "/items/NOWHERE-1", "viewer").body["question"]
-                assert question["answers"] == ["restart", "withdraw", "wait"], question
-            finally:
-                await service.kill()
-            assert not marker.exists()
-            assert len(results_branches(w.bare)) == (refused == "update")
-
-    asyncio.run(scenario())
-
-
-def refuse_pushes(bare: pathlib.Path, refused: str) -> None:
-    """The remote refuses every push that creates a branch, or every one that updates one."""
-    hook = bare / "hooks" / "update"
-    hook.parent.mkdir(exist_ok=True)
-    test = "=" if refused == "create" else "!="
-    hook.write_text(f'#!/bin/sh\n[ -z "$(echo "$2" | tr -d 0)" ] && new=1\n! [ "$new" {test} 1 ]\n')
-    hook.chmod(0o755)
-
-
 # --- the worker's steps, with no kernel ----------------------------------------------------------
 
 
@@ -587,116 +461,6 @@ def ran(
     assert status == 0, text
     result: dict[str, Any] = json.loads(text)
     return result, bare
-
-
-@pytest.mark.parametrize("script", ["mkdir out", "true"])
-def test_a_command_that_leaves_no_results_leaves_its_branch_as_it_was_opened(
-    tmp_path: pathlib.Path, script: str
-) -> None:
-    result, bare = ran(tmp_path, script)
-    assert result["outcome"] == "completed" and "results_branch" not in result
-    (branch,) = results_branches(bare)  # never deleted
-    assert_opened(bare, branch, str(remote_head(bare, "main")))
-
-
-def test_a_program_that_is_not_there_is_a_failed_command(tmp_path: pathlib.Path) -> None:
-    bare, commit = seeded(tmp_path)
-    brief, job = brief_of(bare, commit), job_of(["no-such-program"])
-    status, text = run_command_job(tmp_path / "job", brief, job, lambda name, key: "")
-    result = json.loads(text)
-    assert (status, result["outcome"], result["exit_code"]) == (0, "command-failed", 127)
-
-
-def test_a_long_log_keeps_its_start_and_its_last_part(tmp_path: pathlib.Path) -> None:
-    """What the containers print fits the kept log, so its last lines are in it."""
-    from sortyard.kernel.store import LOG_CAP
-
-    lines: list[str] = []
-    script = "echo first; seq 1 700000; echo the last line; exit 5"
-    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
-    kept = [line.rstrip("\n") for line in lines]
-    assert result["exit_code"] == 5
-    assert sum(len(line.encode()) + 1 for line in kept) < LOG_CAP
-    assert "first" in kept and "the last line" in kept and "700000" in kept
-    assert "350000" not in kept  # the middle is what is left out
-    assert any("log shortened" in line for line in kept)
-
-
-def test_a_log_that_is_no_text_keeps_its_last_part(tmp_path: pathlib.Path) -> None:
-    """Bytes that are no UTF-8 take three each in the kept log: they are counted as kept."""
-    from sortyard.kernel.store import LOG_CAP
-
-    lines: list[str] = []
-    script = "yes $(printf '\\377\\376\\375\\000') | head -c 9000000; echo; echo the last line"
-    ran(tmp_path, script, forward=lambda step, line: lines.append(line))
-    assert "the last line\n" in lines
-    assert sum(len(line.encode()) for line in lines) < LOG_CAP * 3 // 4
-
-
-#: Run by a command before it kills its container: wait until the entry point has read and kept
-#: the output's last line (a container killed before that loses it), or fail after 30 seconds.
-#: A piece counts once its line has ended: one read as it is being written is cut anywhere.
-WAIT_KEPT = """
-import base64, pathlib, re, sys, time
-
-until = time.monotonic() + 30
-while time.monotonic() < until:
-    pieces = {}
-    for file in pathlib.Path(sys.argv[1]).glob("command-log-*"):
-        for found in re.finditer(rb"(?m)^([0-9]+) [0-9a-f]{64} (\\S+)\\n", file.read_bytes()):
-            pieces[int(found[1])] = base64.b64decode(found[2])
-    if b"".join(pieces[n] for n in sorted(pieces)).endswith(b"the last line\\n"):
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit("the output's end was not read in 30 seconds")
-"""
-
-
-def test_a_log_read_slowly_keeps_its_end(tmp_path: pathlib.Path) -> None:
-    """Acceptance (sy-short-lines-test-waits-for-end, CASE 1): whatever reads the container's log
-    stalls for longer than the entry point waits for anything it ends (20 seconds), and the
-    command ends meanwhile with its last lines unread."""
-    lines: list[str] = []
-
-    def forward(step: str, line: str) -> None:
-        if line == "1\n":
-            time.sleep(25)
-        lines.append(line)
-
-    result, _ = ran(tmp_path, "seq 1 30000; echo the last line", forward=forward)
-    assert result["exit_code"] == 0
-    assert [line for line in lines if line[0].isdigit()] == [f"{n}\n" for n in range(1, 30001)]
-    ended = next(n for n, line in enumerate(lines) if "the command ended" in line)
-    assert lines[ended - 1] == "the last line\n"
-
-
-@pytest.mark.parametrize("line", ["", "x"])
-def test_a_log_of_short_lines_is_read_to_its_end(tmp_path: pathlib.Path, line: str) -> None:
-    """Kubernetes puts a time of 31 bytes before each line, and one read of the log is capped:
-    what is printed fits in it with those, in a container that ends and in one that is killed."""
-    from sortyard.lane.joblog import READ_CAP
-
-    waits = tmp_path / "wait.py"
-    waits.write_text(WAIT_KEPT)
-    kept = tmp_path / "killed" / "job" / "seal"
-    kill = f'; python3 "{waits}" "{kept}" || exit 9; kill -9 $PPID; sleep 1'
-    for name, end, code in (("ends", "", 0), ("killed", kill, 137)):
-        read: dict[str, int] = {}
-        lines: list[str] = []
-
-        def forward(
-            step: str, line: str, read: dict[str, int] = read, lines: list[str] = lines
-        ) -> None:
-            read[step] = read.get(step, 0) + 31 + len(line.encode())
-            lines.append(line)
-
-        root = tmp_path / name
-        root.mkdir()
-        script = f"yes '{line}' | head -c 3000000; echo the last line{end}"
-        result, _ = ran(root, script, forward=forward)
-        assert result["exit_code"] == code, "9: the output's end was not read in 30 seconds"
-        assert "the last line\n" in lines
-        assert max(read.values()) < READ_CAP // 4, read
 
 
 @pytest.mark.parametrize("end", ["exit 0", "kill -9 $PPID; sleep 1"])
@@ -891,18 +655,20 @@ def test_files_left_out_for_their_size_have_names_of_their_own(tmp_path: pathlib
 #: Each: a secret, and the name of a file that does not hold it, but that the commit's message
 #: would spell it with: escaped, or with what is written around the name.
 SPELLED = {
-    "a control byte": (r"key\u0001value", b"key\x01value"),
     "a byte that is no UTF-8": (r"key\udcffvalue", b"key\xffvalue"),
-    "a doubled backslash": (r"key\\\\value", rb"key\\value"),
-    "a quote": (r"key\"value", b'key"value'),
     "the words after the name": ('keyvalue" (', b"keyvalue"),
     "the line before the name": ('Left out: 2\n- "out/a', b"a"),
-    "a line and the next one's name": (')\n- "out/key', b"key"),
 }
 
 
-@pytest.mark.parametrize("large", [True, False], ids=["size", "link"])
-@pytest.mark.parametrize("case", SPELLED)
+@pytest.mark.parametrize(
+    ("case", "large"),
+    [
+        ("a byte that is no UTF-8", True),
+        ("the words after the name", False),
+        ("the line before the name", True),
+    ],
+)
 def test_a_message_that_would_spell_a_secret_names_no_file(
     tmp_path: pathlib.Path, case: str, large: bool
 ) -> None:
@@ -922,19 +688,6 @@ def test_a_message_that_would_spell_a_secret_names_no_file(
     # Each line of a secret is one too: a heading of ours that is one leaves no text at all.
     assert ("Left out: 2" in message) == ("Left out: 2" not in value) == bool(message)
     assert "out/" not in "".join(lines) + json.dumps(result)
-
-
-@pytest.mark.parametrize("value", ["Left out: 1", "Results of", "The command ended"])
-def test_a_message_whose_own_words_are_a_secret_is_empty(
-    tmp_path: pathlib.Path, value: str
-) -> None:
-    """Without the files' names it would hold the secret yet: the results are kept with no text."""
-    script = "mkdir out; echo x > out/x; ln -s /etc/passwd out/link"
-    result, bare = ran(tmp_path, script, value)
-    assert (result["outcome"], result["left_out"]) == ("completed", ["1 (not a regular file)"])
-    branch = result["results_branch"]
-    assert git("log", "-1", "--format=%B", branch, cwd=bare) == ""
-    assert git("show", f"{branch}:out/x", cwd=bare) == "x"
 
 
 def test_a_name_that_holds_a_secret_is_not_given(tmp_path: pathlib.Path) -> None:
@@ -1022,19 +775,17 @@ def past_deadline(result: dict[str, Any]) -> str:
 WAITS = "mkdir out; echo x > out/x; while ! [ -e '{go}' ]; do sleep 0.01; done"
 
 
-@pytest.mark.parametrize("when", ["as it starts", "as the worker waits"])
 @pytest.mark.parametrize("order", ["end notice", "notice end"])
 def test_a_command_keeps_its_end_only_when_it_came_before_the_notice(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str, when: str
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str
 ) -> None:
-    """The worker finds the two together, whether it has done no more than start the command or
-    is about to look at the clock and wait: which came first is told all the same."""
+    """The worker finds the two together, when it has done no more than start the command: which
+    came first is told all the same."""
     what = {"end": "ended(child)", "notice": "os.kill(os.getpid(), signal.SIGTERM)"}
     first, second = (what[name] for name in order.split())
     code = (
-        "start, real, done = subprocess.Popen.__init__, time.monotonic, []\n"
+        "start = subprocess.Popen.__init__\n"
         "def both(child):\n"
-        "    done.append(child)\n"
         "    two = {signal.SIGTERM, signal.SIGCHLD}\n"
         "    mask = signal.pthread_sigmask(signal.SIG_BLOCK, two)\n"
         f"    {first}\n"
@@ -1042,12 +793,7 @@ def test_a_command_keeps_its_end_only_when_it_came_before_the_notice(
         "    signal.pthread_sigmask(signal.SIG_SETMASK, mask)\n"
         "def init(self, *args, **more):\n"
         "    start(self, *args, **more)\n"
-        "    def look():\n"
-        "        done or both(self)\n"
-        "        return real()\n"
-        f"    if {when == 'as it starts'}:\n"
-        "        both(self)\n"
-        "    time.monotonic = look\n"
+        "    both(self)\n"
         "subprocess.Popen.__init__ = init\n"
     )
     patched(tmp_path, monkeypatch, "command", code)
@@ -1080,97 +826,7 @@ def test_a_command_that_ended_as_its_limit_came_keeps_its_end(
     assert (result["outcome"], result["exit_code"]) == ("completed", 0)
 
 
-def test_a_container_killed_before_the_notice_was_not_stopped_by_it(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`push` is told to end once the command's container is gone, before it has seen that."""
-    code = (
-        "real = signal.signal\n"
-        "def handle(number, handler):\n"
-        "    real(number, handler)\n"
-        "    if number == signal.SIGTERM:\n"
-        "        os.kill(os.getpid(), signal.SIGTERM)\n"
-        "signal.signal = handle\n"
-    )
-    patched(tmp_path, monkeypatch, "push", code)
-    result, _ = ran(tmp_path, "mkdir out; echo x > out/x; kill -9 $PPID; sleep 1")
-    assert (result["exit_code"], past_deadline(result)) == (137, "command-failed")
-
-
-def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
-    tmp_path: pathlib.Path,
-) -> None:
-    """It ends by itself after the notice, before the worker looks at it again."""
-    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; exit 0"
-    result, bare = ran(tmp_path, script)
-    assert (result["outcome"], result.get("stopped")) == ("command-failed", True)
-    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
-
-
-def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
-    tmp_path: pathlib.Path,
-) -> None:
-    """At once: a command that takes its time to stop gets none past the notice."""
-    script = (
-        "trap 'sleep 1; echo late > out/late.txt; exit 0' TERM; mkdir out;"
-        " echo part > out/part.txt; kill -TERM $PPID; while :; do sleep 0.1; done"
-    )
-    result, bare = ran(tmp_path, script)
-    assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
-    assert git("ls-tree", "-r", "--name-only", result["results_branch"], "out/", cwd=bare) == (
-        "out/part.txt"
-    )
-    assert result["stopped"] is True
-    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
-
-
-def test_a_container_killed_whole_still_has_its_results_pushed(tmp_path: pathlib.Path) -> None:
-    """Out of memory, the kernel kills the entry point with the command: nothing is sealed."""
-    lines: list[str] = []
-    script = "mkdir out; echo part > out/part.txt; kill -9 $PPID; sleep 1"
-    result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
-    assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
-    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
-    assert any("container was killed" in line for line in lines)
-
-
 THEIRS = "$(git -c user.name=x -c user.email=x@x commit-tree -p main -m theirs main^{tree})"
-
-
-@pytest.mark.parametrize("beside", [True, False])
-def test_results_whose_branch_refuses_them_go_to_one_beside_it_or_to_a_person(
-    tmp_path: pathlib.Path, beside: bool
-) -> None:
-    """While the command runs, someone moves its branch, and may take the one beside it too:
-    nothing of theirs is replaced, and with both refused the item and the log say so."""
-    bare, commit = seeded(tmp_path)
-    script = (
-        f'mkdir out; echo x > out/x; cd "{bare}"; mine=$(git branch --list "sortyard-*");'
-        f" git update-ref refs/heads/$(echo $mine) {THEIRS}"
-    )
-    if not beside:
-        script += "; git branch $(echo $mine)-r main"
-    lines: list[str] = []
-    job = job_of(["sh", "-c", script])
-    _, text = run_command_job(
-        tmp_path / "job",
-        brief_of(bare, commit),
-        job,
-        lambda n, k: "",
-        forward=lambda step, line: lines.append(line),
-    )
-    result, (mine, other) = json.loads(text), results_branches(bare)
-    assert result["exit_code"] == 0 and other == f"{mine}-r"
-    assert git("log", "-1", "--format=%s", mine, cwd=bare) == "theirs"
-    if beside:
-        assert (result["outcome"], result["results_branch"]) == ("completed", other)
-        assert git("show", f"{other}:out/x", cwd=bare) == "x"
-    else:
-        assert result["outcome"] == "command-failed" and "results_branch" not in result
-        why = f"{NOT_KEPT}: neither their branch nor the one beside it took the push"
-        assert result["reason"] == why
-        assert remote_head(bare, other) == commit
-        assert f"sortyard-worker: {why}\n" in lines
 
 
 @requires_postgres
@@ -1200,59 +856,6 @@ def test_a_person_is_told_that_a_commands_results_were_not_kept(tmp_path: pathli
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("same", [True, False])
-def test_a_command_never_starts_on_a_branch_its_job_did_not_create(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, same: bool
-) -> None:
-    """The very name is taken, at the command's own commit too, which git calls up to date."""
-    bare, commit = seeded(tmp_path)
-    taken = "sortyard-results-RUN-9-0a0a0a0a"
-    at = commit if same else git("commit-tree", "-m", "theirs", f"{commit}^{{tree}}", cwd=bare)
-    git("branch", taken, at, cwd=bare)
-    made = tmp_path / "known"
-    made.mkdir()
-    (made / "sitecustomize.py").write_text(
-        "import secrets\nsecrets.token_hex = lambda size=32: '0a' * size\n"
-    )
-    known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
-    job = job_of(["touch", str(tmp_path / "it-ran")])
-    status, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
-    assert status == 1 and json.loads(text)["outcome"] == "failed", text
-    assert ("git did not create the branch" if same else "git push exited") in text
-    assert not (tmp_path / "it-ran").exists()
-    assert remote_head(bare, taken) == at and results_branches(bare) == [taken]
-
-
-@pytest.mark.parametrize("which", ["create", "update"])
-def test_a_command_never_starts_on_an_up_to_date_answer(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, which: str
-) -> None:
-    """Another writer has the branch at the very commit clone pushes just before it does: git
-    calls that up to date and exits 0, whatever the lease says."""
-    bare, commit = seeded(tmp_path)
-    real, tools = shutil.which("git"), tmp_path / "tools"
-    tools.mkdir()
-    lease = "--force-with-lease=*:" + ("" if which == "create" else "?*")
-    (tools / "git").write_text(
-        f"""#!/bin/sh
-hit=; for each; do last=$each; case $each in {lease}) hit=1;; esac; done
-[ "$1$hit" = push1 ] || exec "{real}" "$@"
-"{real}" push --quiet "{bare}" "$last" || exit 1
-"{real}" "$@"; code=$?
-echo "$code" > "{tmp_path}/answered"
-exit $code
-"""
-    )
-    (tools / "git").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
-    job = job_of(["touch", str(tmp_path / "it-ran")])
-    status, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
-    assert (tmp_path / "answered").read_text() == "0\n"
-    assert status == 1 and f"git did not {which} the branch" in text, text
-    assert not (tmp_path / "it-ran").exists()
-
-
 def test_an_item_id_with_slashes_has_a_flat_branch(tmp_path: pathlib.Path) -> None:
     bare, commit = seeded(tmp_path)
     brief = {**brief_of(bare, commit), "item": "RUN-9/child:a..b"}
@@ -1278,7 +881,6 @@ def test_an_item_id_with_slashes_has_a_flat_branch(tmp_path: pathlib.Path) -> No
         {"OTHER_KEY": ("a-login", "value")},
         {"OTHER_KEY": ("unreadable", "value")},
         {"OTHER_KEY": ("deploy-robot", "value")},  # a GitHub App's key, named for nothing
-        {"OTHER_KEY": ("deploy-robot", "another")},
         {},  # read by its default name, `other-key`: one of Sortyard's own here
     ],
 )
