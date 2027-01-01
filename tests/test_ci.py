@@ -968,6 +968,26 @@ def test_ci_error_lines_are_read_for_the_brief_only_never_for_check_routing() ->
     assert [t["test"] for t in brief.close()] == [BRIEF_Y]
 
 
+def test_ci_a_credential_cut_in_a_checks_output_leaves_no_part_and_every_test_is_named() -> None:
+    from sortyard.redaction import masked
+    from tests.test_lane_github import call, red_world, world
+
+    token, quoted = "ghp_" + "Zq7" * 12, 'password="' + "horse staple " * 9 + '"'
+    errors = ("no", "e " * 140 + token, "e " * 120 + quoted, "no")
+    log = _actions_log(*(f"FAILED t.py::test_{n} - {said}" for n, said in enumerate(errors)))
+    # The kept end (3,000 bytes) begins inside the token.
+    log += f"{token} {'ok ' * 986}\nlast\n".encode()
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log)
+        red = ci(call("checking"))
+    assert red is not None
+    (entry,) = masked(red["detail"]["output"])["checks"]
+    tests = entry["failure"]["failed_tests"]
+    assert [test["test"] for test in tests] == [f"t.py::test_{n}" for n in range(4)]
+    assert entry["log"].endswith("last")
+    assert [part for part in ("Zq7", "horse") if part in json.dumps(entry)] == []
+
+
 @requires_postgres
 def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_head(
     tmp_path: Any,

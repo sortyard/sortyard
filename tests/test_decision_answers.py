@@ -1432,10 +1432,7 @@ def test_flake_strikes_once_per_job_run_and_only_on_exact_ids_of_jobs_failing_no
         fw.w.fake.check(fw.w.repo, fw.head, "test", "failure", output=said, log=log)
         (run,) = [r for r in fw.w.repo.runs[fw.head] if r["name"] == "test"]
         made = check_output.failure(log.decode(), [])
-        old = [
-            {"test": t["test"], "error": t["error"][: check_output.LINE]}
-            for t in made["failed_tests"]
-        ]
+        old = [{"test": t["test"], "error": "E" * check_output.LINE} for t in made["failed_tests"]]
         assert old == [{"test": short, "error": "E" * check_output.LINE}]
         kept = {**made, "failed_tests": old, EVERY_TEST: True, "summary_line": "1 failed"}
         fw.w.port._reads[(REPO, int(run["id"]))] = ("", kept)

@@ -1409,7 +1409,7 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
     strict fake GitHub, and an unreadable log yields a finding that says so"""
     log = b"".join(b"line %d\0\n" % n for n in range(1, 1001))
     with world() as w:
-        ci, head = red_world(w, ["test"], output={"title": "T", "summary": "S" * BIG}, log=log)
+        ci, head = red_world(w, ["test"], output={"title": "T", "summary": "S " * BIG}, log=log)
         red = ci(call("checking"))
         assert red is not None and red["outcome"] == "red"
         finding = red["detail"]["finding"]
@@ -1485,8 +1485,7 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
         }
         assert tests[1]["test"] == "tests/test_api_contract.py::test_0"
         error = tests[1]["error"]
-        assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
-        assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert error == "json.decoder.JSONDecodeError: Expecting value"  # no part of a word
         assert w.calls("actions/get-job-for-workflow-run") == 1
         assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
         # The same failed check run seen again (a fix that changed nothing) is not read again.
@@ -1566,10 +1565,10 @@ def test_summaries_hold_little_and_read_long_lines_by_their_head() -> None:
             assert len(summaries._head) <= check_output.LINE_HEAD
         tests = summaries.close()
         assert len(tests) == check_output.TESTS
-        # Clipped at LINE: kept, but never an exact id (the flake registry matches none).
+        # Longer than LINE: kept whole, but never an exact id (the flake registry matches none).
         assert tests[0] == {
-            "test": long_id[: check_output.LINE],
-            "error": "E" * check_output.LINE,
+            "test": long_id,
+            "error": check_output.TOO_LONG,
             "inexact": True,
         }
         assert tests[1]["test"] == "tests/t.py::test_0"
@@ -1805,7 +1804,7 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
         assert max(len(json.dumps(made)), engine_bytes(made)) <= bound <= CAP < 150_000
         assert "\\u0000" not in json.dumps(made)
     # Whole texts that fit are kept as they are; a cut says so.
-    assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
+    assert clip("abc", 60) == "abc" and clip("x " * 100, 60).endswith(" [cut]")
     assert clip("a\nb" * 100, 60, tail=True).startswith("[cut] ")
 
 
@@ -1814,7 +1813,7 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
     without an id: each is one entry's output, never the verdict"""
     emoji = "😀" * 44
     with world() as w:
-        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=b"x" * 70_000 + b"ACTUAL\n")
+        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=b"x" * 70_000 + b"\nEND\n")
         listed = 0
 
         def rerun(seen: Any) -> None:
@@ -1831,7 +1830,7 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
         by_name = {red["detail"]["failed"][i]: e for i, e in mine.items()}
         assert by_name["test"]["log"].startswith("output unavailable: the check no longer fails")
         for name in (emoji + "a", emoji + "b"):
-            assert by_name[name]["log"].endswith("ACTUAL")  # the end of a long last line survives
+            assert by_name[name]["log"].endswith("END")  # the line after the cut one survives
     odd = {"total_count": 1, "check_runs": [{"name": "test", "status": "completed"}]}
 
     class Odd(CheckOutput):
