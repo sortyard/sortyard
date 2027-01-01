@@ -29,6 +29,7 @@ from sortyard.kernel.states import (
     State,
     StateTable,
     StateTableError,
+    design_stage_text,
     errors,
     load,
     shipped,
@@ -2670,6 +2671,82 @@ def test_a_history_the_base_workflow_recorded_replays_under_the_current_code() -
     ended = asyncio.run(asyncio.wait_for(scenario(), 120))
     assert (ended.status, ended.defect) == ("completed", None)
     assert fakes.states().count("fixing") == 2, fakes.states()  # the base's path, as it ran
+
+
+def test_a_history_that_recorded_a_repeat_finding_replays_on_the_path_it_took() -> None:
+    """CASE 2 of sy-out-repeat-finding (R11): no review answers `repeat-finding` any more, but a
+    history the release before recorded (tests/item_pre_job_stats) may hold that signal. The
+    current code replays it on the route the item's pinned table gave it then, to a person
+    (STOPPED) and back to the designer (DESIGNED), with no defect, and takes each item on."""
+    from sortyard.engine.testing import local_engine
+    from sortyard.kernel import item as current_item
+    from sortyard.kernel.item import send_outcome, start_item
+    from tests import item_pre_job_stats
+    from tests.test_item_workflow import SILENT, Kernel, Ruled, replayed_to_the_end, serving
+
+    to_person = 'repeat-finding = "decision"'
+    assert BEFORE_AUTO.count(to_person) == 1
+    to_designer = BEFORE_AUTO.replace(to_person, 'repeat-finding = "designing"')
+    tables = {"STOPPED": load(BEFORE_AUTO), "DESIGNED": load(design_stage_text(to_designer))}
+    rests = {"STOPPED": "escalated", "DESIGNED": "designing"}
+    found = {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}}
+    fakes = Ruled(
+        script={
+            **{f"{name}/reviewing": [found, SILENT] for name in tables},
+            "DESIGNED/designing": [{"outcome": "not-risky"}, SILENT],
+            "DESIGNED/merging": [
+                {"outcome": "unreviewed", "detail": {"head": HELD}},
+                {"outcome": "merged", "detail": {"head": REPAIRED}},
+            ],
+            "STOPPED/merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
+        }
+    )
+    repeated = {"head": HELD, "rule": "repeat-finding", "findings": [_LEAK], "repeated": [0]}
+
+    def path(name: str) -> list[str]:
+        return [e["state"] for e in fakes.events if e["item"] == name]
+
+    async def scenario() -> list[Any]:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            started = {}
+            async with serving(engine, fakes, item_pre_job_stats, *tables.values()):
+                for name, table in tables.items():
+                    started[name] = await start_item(engine, name, tenant="acme", table=table)
+                    while len([c for c in fakes.calls_for("reviewing") if c["item"] == name]) < 2:
+                        await asyncio.sleep(0.05)
+                    await old.idle_in(started[name], "reviewing")
+                    await send_outcome(
+                        engine,
+                        started[name],
+                        state="reviewing",
+                        outcome="repeat-finding",
+                        detail=repeated,
+                    )
+                    await old.idle_in(started[name], rests[name])
+            async with serving(engine, fakes, current_item, *tables.values()):
+                await send_request(
+                    engine,
+                    started["STOPPED"],
+                    request_id="r1",
+                    answer="withdraw",
+                    reason="",
+                    by=OPERATOR,
+                )
+                await send_outcome(
+                    engine, started["DESIGNED"], state="designing", outcome="not-risky"
+                )
+                return [await replayed_to_the_end(engine, i) for i in started.values()]
+
+    ends = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert [(r.status, r.defect) for r in ends] == [("completed", None)] * 2
+    to_review = ["building", "checking", "reviewing"]
+    again = [*to_review, "fixing", "checking-after-fix", "merging", "reviewing"]
+    stopped = ["decision", "escalated", "decision", "withdrawn"]
+    assert path("STOPPED") == ["planning", "admitted", *again, *stopped]
+    redesigned = ["designing", *to_review, "merging", "merged"]
+    assert path("DESIGNED") == ["planning", "admitted", "designing", *again, *redesigned]
 
 
 _TICK = timedelta(milliseconds=200)  # a stay limit that passes within the test
