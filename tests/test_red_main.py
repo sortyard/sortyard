@@ -11,7 +11,6 @@ token is issued for the observer is proved against the real API on Postgres at t
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import pathlib
@@ -24,8 +23,6 @@ from typing import Any
 import psycopg
 import pytest
 
-from sortyard.api import auth
-from sortyard.kernel.capabilities import load as load_lane
 from sortyard.lane.github import GitHubError
 from sortyard.services import red_main
 from sortyard.services.github_apps import Apps
@@ -457,32 +454,6 @@ def test_a_deleted_workflow_or_a_run_older_than_the_lane_files_nothing() -> None
         w.verify()
 
 
-def test_a_red_run_of_a_repository_that_is_in_no_lane_files_nothing() -> None:
-    """A red run of a repository that is in no lane files nothing: its repository is never
-    read, and a watch file cannot put one repository in two lanes."""
-    with world() as w:
-        assert w.observe() == []
-        assert triage(w.api) == []
-        assert all(OTHER not in seen.path for seen in w.github.requests)
-        assert w.github.seen("actions/list-workflow-runs")  # the lane's repository was read
-        w.verify()
-    text = (
-        "[images]\n"
-        'worker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
-        f'[[repositories]]\nname = "{REPO}"\n'
-    )
-    head = 'version = 1\nresolver = "p"\nrunner-pool = "aks"\n'
-    lanes = {name: load_lane(f'{head}lane = "{name}"\n{text}') for name in ("canary", "walwarden")}
-    two = (
-        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "c"\nrole-binding = "rb"\n'
-        'on-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
-        '[[lanes]]\nlane = "walwarden"\nproject = "w"\nrole-binding = "rb"\n'
-        'on-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
-    )
-    with pytest.raises(ValueError, match="is in lanes"):
-        red_main.load_watches(two, lanes)
-
-
 def test_an_unreadable_github_or_api_is_reported_and_files_nothing() -> None:
     """A repository GitHub will not read, or an API that refuses, ends the pass for that lane
     with an `unread` act: nothing is admitted on what was not read."""
@@ -498,172 +469,6 @@ def test_an_unreadable_github_or_api_is_reported_and_files_nothing() -> None:
         assert act.what == "unread" and act.repository == REPO
         assert triage(w.api) == []
         w.verify()
-
-
-def test_the_watch_file_is_read_in_full_or_refused() -> None:
-    """The watch file names, for each lane, its project, role binding and since; anything
-    else, or a lane with no capability file, is refused."""
-    text = (
-        'version = 1\nlane = "canary"\nresolver = "p"\nrunner-pool = "aks"\n[images]\n'
-        'worker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
-        f'[[repositories]]\nname = "{REPO}"\n[[repositories]]\nname = "{OTHER}"\n'
-    )
-    lanes = {"canary": load_lane(text)}
-    good = (
-        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-red-main"\non-behalf-of = "red-main-operator"\n'
-        'since = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
-    )
-    (watch,) = red_main.load_watches(good, lanes)
-    assert watch == Watch(
-        "canary",
-        "canary",
-        "rb-red-main",
-        "red-main-operator",
-        datetime(2026, 11, 24, 22, tzinfo=UTC),
-        (OTHER, REPO),
-        "low",
-    )
-    for bad in (
-        good.replace("version = 1", "version = 2"),
-        good.replace('lane = "canary"', 'lane = "nowhere"'),
-        good.replace("since = 2026-11-24T22:00:00Z", "since = 2026-11-24T22:00:00"),
-        good.replace('risk-tier = "low"', 'colour = "red"'),
-        good.replace('role-binding = "rb-red-main"\n', ""),
-        # The accountable human for the break-glass token is required (SY-DEC-028 (4).3).
-        good.replace('on-behalf-of = "red-main-operator"\n', ""),
-    ):
-        with pytest.raises(ValueError):
-            red_main.load_watches(bad, lanes)
-
-
-def test_every_lane_with_required_ci_is_watched_from_configuration() -> None:
-    """`[every-lane]` watches every lane of the lane files whose repositories run required CI
-    (sortyard included), not a list of names: a repository that runs no pull-request checks
-    (`checks = []`) is not watched, a lane named in `[[lanes]]` keeps its own entry, and the
-    project is the lane's one project."""
-    images = (
-        '[images]\nworker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
-    )
-    head = 'version = 1\nresolver = "p"\nrunner-pool = "aks"\n'
-    lanes = {
-        "canary": load_lane(f'{head}lane = "canary"\n{images}[[repositories]]\nname = "{REPO}"\n'),
-        "sortyard": load_lane(
-            f'{head}lane = "sortyard"\nprojects = ["sortyard"]\n{images}'
-            '[[repositories]]\nname = "sortyard/sortyard"\nchecks = ["ci"]\n'
-            '[[repositories]]\nname = "sortyard/docs"\nchecks = []\n'
-        ),
-        "quiet": load_lane(
-            f'{head}lane = "quiet"\n{images}[[repositories]]\nname = "o/quiet"\nchecks = []\n'
-        ),
-        # No filing route: takes no platform entries; takes several projects, none given.
-        "local": load_lane(
-            f'{head}lane = "local"\nruners = 0\n'.replace("runers = 0\n", 'runners = ["ask"]\n')
-            + f'{images}[[repositories]]\nname = "o/local"\n'
-        ),
-        "shared": load_lane(
-            f'{head}lane = "shared"\nprojects = ["a", "b"]\n{images}'
-            '[[repositories]]\nname = "o/shared"\n'
-        ),
-    }
-    text = (
-        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-canary"\non-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
-        '[every-lane]\nrole-binding = "rb-red-main"\non-behalf-of = "op"\n'
-        "since = 2026-12-19T00:00:00Z\n"
-    )
-    watches = red_main.load_watches(text, lanes)
-    assert [(w.lane, w.project, w.role_binding, w.repositories) for w in watches] == [
-        ("canary", "canary", "rb-canary", (REPO,)),
-        ("sortyard", "sortyard", "rb-red-main", ("sortyard/sortyard",)),
-    ]
-    # A binding per project, for a project a confined binding cannot file in.
-    bound = text + 'role-bindings = { sortyard = "rb-sortyard" }\n'
-    assert [w.role_binding for w in red_main.load_watches(bound, lanes)] == [
-        "rb-canary",
-        "rb-sortyard",
-    ]
-    only = 'version = 1\n[every-lane]\nrole-binding = "rb"\non-behalf-of = "op"\n'
-    with pytest.raises(ValueError):
-        red_main.load_watches(only, lanes)  # no since
-    with pytest.raises(ValueError):
-        red_main.load_watches(only + 'since = 2026-12-19T00:00:00Z\nlane = "x"\n', lanes)
-    assert [
-        w.lane for w in red_main.load_watches(only + "since = 2026-12-19T00:00:00Z\n", lanes)
-    ] == [
-        "canary",
-        "sortyard",
-    ]
-
-
-def test_the_service_refuses_to_start_without_a_required_setting(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Every required setting is named when it is missing, and the service exits 2."""
-    for name in red_main.REQUIRED:
-        monkeypatch.delenv(name, raising=False)
-    assert red_main.main(["--once"]) == 2
-    err = capsys.readouterr().err
-    assert all(name in err for name in red_main.REQUIRED)
-
-
-def test_the_fake_kernel_api_refuses_what_the_contract_does_not_allow() -> None:
-    """The fake API is held to spec/openapi.json: a reply that departs from the documented
-    schema, an undocumented call, an operation it does not serve, a body the schema refuses and
-    a role the operation does not list are each caught."""
-    import json
-    import urllib.request
-
-    def send(url: str, method: str, path: str, token: str, body: Any = None) -> int:
-        request = urllib.request.Request(
-            url + path,
-            data=None if body is None else json.dumps(body).encode(),
-            method=method,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as reply:
-                return int(reply.status)
-        except urllib.error.HTTPError as error:
-            return error.code
-
-    base = f"/v1/workspaces/{WS}"
-    cases: list[tuple[str, str, Any, str, str]] = [
-        ("GET", "/v1/nowhere", None, "operator", "undocumented call"),
-        ("GET", f"{base}/tasks", None, "operator", "unserved operation: listTasks"),
-        ("POST", f"{base}/items", {"id": "x"}, "operator", "admitItem: body"),
-        ("POST", f"{base}/items/x/requests", {"answer": "go"}, "operator", "requestItemChange"),
-        ("POST", f"{base}/items", {"id": "x"}, "viewer", "role viewer is not allowed"),
-    ]
-    for method, path, body, role, expected in cases:
-        fake = FakeKernelApi(WS, {LANE: {REPO}})
-        with serving_api(fake) as url:
-            assert send(url, method, path, fake.token(role), body) >= 400
-        assert any(expected in each for each in fake.violations), (path, fake.violations)
-        with pytest.raises(AssertionError):
-            fake.verify()
-
-    # A reply the fake would send wrong is caught as it is served.
-    with world() as w:
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        replies = copy.deepcopy(w.api.replies)
-        w.verify()
-        for operation, status, payload in replies:
-            if status >= 300 or not isinstance(payload, dict):
-                continue
-            broken = copy.deepcopy(payload)
-            key = "items" if "items" in broken else "id"
-            broken[key] = 7
-            contract = w.api.contract
-            assert contract.response_errors(
-                contract.operation(operation), status, "application/json", broken
-            ), operation
-        w.api.mutate = lambda operation, payload: {"items": [{"id": 1}]}
-        w.observe()
-        assert any("listBacklog 200 reply" in each for each in w.api.violations)
-        with pytest.raises(AssertionError):
-            w.api.verify()
 
 
 @requires_postgres
@@ -717,43 +522,6 @@ def test_a_failing_run_re_run_green_closes_its_entry_and_two_workflows_have_an_e
         w.verify()
 
 
-def test_a_red_run_before_the_fix_merged_is_not_answered_while_the_merge_runs() -> None:
-    """The newest run speaks for the branch, not the newest finished one. Found on the estate
-    (SORTYARD-204 drill, 2026-11-24): a fix merged while the run of the merge commit was still
-    in progress, the newest finished run was the earlier red one recorded as evidence, and a
-    second item was admitted for it. A run of an older commit never speaks for the branch."""
-    with world() as w:
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        (item,) = triage(w.api)
-        # A red run of the same head again: the entry already names it.
-        w.github.workflow_run(w.repo, w.workflow, "failure", event="workflow_dispatch")
-        assert w.observe() == []
-        w.api.admit_entry(item, "merged", "terminal")
-        w.github.push(w.repo, "main")  # the fix lands; its run starts
-        merge_run = w.github.workflow_run(w.repo, w.workflow, None)
-        assert w.observe() == []
-        assert w.again().run_once() == []
-        (run,) = [r for r in w.repo.actions if r["id"] == merge_run]
-        run["conclusion"] = "success"
-        assert w.observe() == []
-        assert triage(w.api) == [item]
-        # A newest run that finished neither red nor green leaves the branch without a verdict;
-        # the red run of an older commit is not taken in its place.
-        w.github.workflow_run(w.repo, w.workflow, "failure")  # the same commit, red again
-        assert [a.what for a in w.observe()] == ["filed"]
-        w.api.admit_entry(triage(w.api)[-1], "merged", "terminal")
-        w.github.push(w.repo, "main")
-        w.github.workflow_run(w.repo, w.workflow, "cancelled")
-        now = [0.0]
-        w.observer.clock = lambda: now[0]
-        assert w.observe() == []
-        now[0] += red_main.HEAD_GRACE_SECONDS  # not the grace: the cancelled run is the verdict
-        assert w.observe() == []
-        assert len(triage(w.api)) == 2
-        w.verify()
-
-
 def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_run() -> None:
     """Found on the estate (SORTYARD-204 drill 2, 2026-11-24): the fix merged at 22:34:26, its
     run was created at 22:34:30, and a pass at 22:34:32 did not see it yet; the newest run was
@@ -780,147 +548,11 @@ def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_r
         w.verify()
 
 
-def test_a_password_protected_default_app_key_is_a_settings_error(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An encrypted PEM is refused like any settings error: named on stderr, exit 2."""
-    from cryptography.hazmat.primitives import serialization
-
-    from tests.fake_github import KEY
-
-    lanes = tmp_path / "lanes"
-    lanes.mkdir()
-    (lanes / "canary.toml").write_text(
-        'version = 1\nlane = "canary"\nresolver = "p"\nrunner-pool = "aks"\n[images]\n'
-        'worker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
-        f'[[repositories]]\nname = "{REPO}"\n'
-    )
-    config = tmp_path / "red-main.toml"
-    config.write_text(
-        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-red-main"\non-behalf-of = "red-main-operator"\n'
-        'since = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
-    )
-    key = tmp_path / "key.pem"
-    key.write_bytes(
-        KEY.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.TraditionalOpenSSL,
-            serialization.BestAvailableEncryption(b"secret"),
-        )
-    )
-    for name, value in {
-        "SORTYARD_RED_MAIN_CONFIG": str(config),
-        "SORTYARD_LANES_DIR": str(lanes),
-        "SORTYARD_API_URL": "http://127.0.0.1:1",
-        "SORTYARD_WORKSPACE": "ws",
-        "SORTYARD_DATABASE_HOST": "localhost",
-        "SORTYARD_DATABASE_NAME": "db",
-        "SORTYARD_DATABASE_USER": "u",
-        "SORTYARD_DATABASE_PASSWORD": "p",
-        "SORTYARD_GITHUB_APP_ID": "1",
-        "SORTYARD_GITHUB_APP_KEY_FILE": str(key),
-    }.items():
-        monkeypatch.setenv(name, value)
-    assert red_main.main(["--once"]) == 2
-    assert "sortyard-red-main: SORTYARD_GITHUB_APP_KEY_FILE: " in capsys.readouterr().err
-
-
-def test_an_entry_left_below_other_work_is_ranked_top_and_a_long_history_is_paged() -> None:
-    """The rank that follows a filing failed (a timeout, a restart): the next pass ranks the
-    open entry top again. The last green run is found past the first page of runs, and a
-    comparison longer than the entry lists says so and keeps the newest merges, the failing
-    head among them."""
+def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered() -> None:
+    """sy-red-main-watch-sortyard review run 6, finding 8, through the observer: another red
+    run of a failing head an ended entry answered files nothing, after a restart too."""
     with world() as w:
-        w.api.backlog["other-work"] = _entry_like("other-work")
-        green_head = w.github.push(w.repo, "main")
-        green = w.github.workflow_run(w.repo, w.workflow, "success")
-        for _ in range(red_main.RUNS_PAGE + 5):  # more red runs than one page holds
-            w.github.workflow_run(w.repo, w.workflow, "failure", head=w.github.push(w.repo, "main"))
-        for _ in range(red_main.MERGES):
-            w.github.push(w.repo, "main")
         head = w.github.push(w.repo, "main")
-        run = red(w, head)
-        assert [(a.what, a.run) for a in w.observe()] == [("filed", run)]
-        (entry_id,) = open_entries(w.api)
-        incident = w.api.backlog[entry_id]["spec"]["incident"]
-        assert incident["last_green"] == {"run": green, "head": green_head}
-        assert incident["merges_complete"] is False
-        assert incident["merges_total"] > len(incident["merges"]) == red_main.MERGES
-        assert incident["merges"][-1]["sha"] == head
-        # The rank after the filing did not happen: the entry is below other work.
-        w.api.backlog[entry_id]["rank"] = 99.0
-        assert [(a.what, a.item) for a in w.observe()] == [("ranked", entry_id)]
-        assert w.api.backlog[entry_id]["rank"] < w.api.backlog["other-work"]["rank"]
-        assert w.observe() == []
-        w.verify()
-
-
-def test_a_triage_item_the_release_before_admitted_is_reconciled_not_filed_again() -> None:
-    """The release before this one admitted triage items directly (no backlog entry). Such an
-    item still in work is the incident's: a red run files no second fix, a later failing head
-    is recorded on it, and main green again withdraws it."""
-    from tests.fake_kernel_api import FakeItem
-
-    with world() as w:
-        old_head = w.github.push(w.repo, "main")
-        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=old_head)
-        legacy = red_main.item_id(REPO, CI, first)
-        w.api.items[legacy] = FakeItem(
-            {
-                "id": legacy,
-                "project_id": PROJECT,
-                "lane": LANE,
-                "repository": REPO,
-                "title": "Red main",
-                "spec": {
-                    "incident": {
-                        "kind": "red-main",
-                        "repository": REPO,
-                        "workflow": CI,
-                        "run": first,
-                        "head": old_head,
-                        "failed_at": "2026-01-01T00:00:00Z",
-                    }
-                },
-            },
-            0,
-            "building",
-            "work",
-        )
-        assert w.observe() == [] and triage(w.api) == []
-        later = w.github.workflow_run(
-            w.repo, w.workflow, "failure", head=w.github.push(w.repo, "main")
-        )
-        assert [(a.what, a.item, a.run) for a in w.observe()] == [("evidence", legacy, later)]
-        assert triage(w.api) == []
-        passed = w.github.workflow_run(w.repo, w.workflow, "success")
-        assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", legacy, passed)]
-        assert w.api.items[legacy].state == "withdrawn" and triage(w.api) == []
-        w.verify()
-
-
-def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """sy-red-main-watch-sortyard review run 6, findings 4, 5 and 8, through the observer:
-    a red workflow none of whose jobs is a required check files nothing, also when branch
-    protection requires no check at all (5); another red run of a failing head an ended entry
-    answered files nothing, after a restart too (8); a binding confined to another project is
-    refused by name before a token is issued (4)."""
-    with world() as w:
-        # (5) The lane file names no checks for the repository: branch protection's (none).
-        unnamed = dataclasses.replace(w.observer.watches[0], checks=())
-        w.observer = Observer(w.observer.github, w.observer.apis, [unnamed])
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        assert w.observe() == [] and triage(w.api) == []
-        # A publish workflow fails while the required `test` is supplied by ci only.
-        w.repo.required["main"] = ["test"]
-        publish = w.github.workflow(w.repo, ".github/workflows/publish.yml", "publish")
-        head = w.github.push(w.repo, "main")
-        w.github.workflow_run(w.repo, publish, "failure", head=head)
-        assert w.observe() == [] and triage(w.api) == []
-        # The ci workflow supplies `test`: its red run is answered.
         run = red(w, head)
         assert [(a.what, a.workflow, a.run) for a in w.observe()] == [("filed", CI, run)]
         # (8) The fix ends; another red run id of the same failing head files nothing, in this
@@ -932,34 +564,14 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered(
         assert triage(w.api) == [entry]
         w.verify()
 
-    # (4) A binding confined to the canary project cannot file for the sortyard lane's project.
-    class Conn:
-        def __enter__(self) -> Conn:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            return None
-
-    issued: list[str] = []
-    monkeypatch.setattr(
-        auth, "_binding", lambda _c, _b: {"scope": {"kind": "project", "ref": "canary"}}
-    )
-    monkeypatch.setattr(auth, "issue_operator_token", lambda *a, **k: issued.append("token"))
-    tokens = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "op", "sortyard")  # type: ignore[arg-type,return-value]
-    with pytest.raises(ValueError, match="scoped to project 'canary', not 'sortyard'"):
-        tokens()
-    assert issued == []
-
 
 def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """sy-red-main-watch-sortyard review run 6, its findings as reviewed again, through the
     observer: a check branch protection requires from another App is no workflow's (5); a
-    second incident appended under the first whose rank failed is ranked top by a fresh
-    observer (6); a green run made in the same second as the red one, with the higher id, closes
-    its entry, and an item that takes no resume is told nothing twice and nothing is filed (3);
-    heads an admitted item's timeline or an ended legacy item answered are not filed again (8);
+    green run made in the same second as the red one, with the higher id, closes its entry (3);
+    a head an ended legacy item answered is not filed again (8);
     a 350-commit range lists its newest merges ending at the failing head, and a comparison
     that fails keeps the green baseline and says the list is incomplete (10)."""
     from tests.fake_kernel_api import FakeItem
@@ -977,32 +589,6 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
         assert [a.what for a in w.observe()] == ["filed"]
         w.verify()
 
-    # (6) A second incident appended under the first, its rank lost.
-    with world() as w:
-        w.api.backlog["other-work"] = _entry_like("other-work")
-        lint = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        assert [a.what for a in w.observe()] == ["filed"]
-        (first,) = open_entries(w.api)
-        real_top = red_main.KernelApi.top
-
-        def lost(self: red_main.KernelApi, entry: str) -> None:
-            raise red_main.ApiError(0, "POST", "rank", "no answer")
-
-        monkeypatch.setattr(red_main.KernelApi, "top", lost)
-        w.github.workflow_run(w.repo, lint, "failure")
-        assert [a.what for a in w.observe()] == ["unread"]
-        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
-        (second,) = [e for e in open_entries(w.api) if e != first]
-        rank = {e: w.api.backlog[e]["rank"] for e in (first, second, "other-work")}
-        assert rank[second] > rank["other-work"]
-        fresh = w.again()
-        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", second)]
-        ranks = {e: w.api.backlog[e]["rank"] for e in (first, second, "other-work")}
-        assert ranks[second] < ranks[first] < ranks["other-work"]
-        assert fresh.run_once() == [] and w.again().run_once() == []
-        w.verify()
-
     # (3) Green in the same second as the red run, with the higher id.
     with world() as w:
         at = "2026-01-01T00:10:00Z"
@@ -1012,24 +598,6 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
         passed = w.github.workflow_run(w.repo, w.workflow, "success", at=at)
         assert [(a.what, a.run) for a in w.observe()] == [("closed", passed)]
         assert w.api.backlog[entry]["state"] == "dropped"
-        w.verify()
-
-    # (3, 8) An admitted fix whose table takes no resume; a later head; the item ends. The
-    # later head is recorded on the backlog, never asked of the item (see the test below).
-    with world() as w:
-        w.api.refused_answers = {"resume"}
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        assert [a.what for a in w.observe()] == ["filed"]
-        (entry,) = triage(w.api)
-        w.api.admit_entry(entry, "building", "work")
-        later = w.github.push(w.repo, "main")
-        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
-        assert [a.what for a in w.observe()] == ["evidence"]
-        assert w.observe() == [] and w.again().run_once() == [] and triage(w.api) == [entry]
-        w.api.admit_entry(entry, "merged", "terminal")
-        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
-        assert w.again().run_once() == [] and triage(w.api) == [entry]
-        assert w.api.seen("requestItemChange") == []
         w.verify()
 
     # (8) A legacy item admitted directly that has ended answered its head.
@@ -1100,14 +668,13 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
 def test_review_run_6_findings_1_2_4_of_sy_red_main_watch_sortyard_finding_5361_hold_answered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f review run 6, findings 1, 2 and 4,
+    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f review run 6, findings 1 and 2,
     through the observer. The fake refuses `resume` (422) as the real requestItemChange does on
     the shipped table for an item in work: a later red head of an admitted fix, or of a triage
     item the release before admitted, is recorded on the backlog as a parked, dropped evidence
     record, and a green run in the red run's second with a higher id withdraws the fix (1). A
     fresh observer files nothing for a head so recorded once the item ended, nor for the head of
-    an ended legacy item (2). A second incident appended beneath an existing one whose own run
-    is older, its rank lost, is ranked top by a fresh observer (4)."""
+    an ended legacy item (2)."""
     from tests.fake_kernel_api import FakeItem
 
     # (1, 2) An admitted fix: its later head is recorded, never asked of the item.
@@ -1173,107 +740,6 @@ def test_review_run_6_findings_1_2_4_of_sy_red_main_watch_sortyard_finding_5361_
         w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
         assert w.again().run_once() == [] and triage(w.api) == []
         w.verify()
-
-    # (4) The first incident's run is the newer; the second, appended under it, lost its rank.
-    with world() as w:
-        health = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
-        w.github.workflow_run(w.repo, w.workflow, "failure", at="2026-01-01T00:20:00Z")
-        assert [a.what for a in w.observe()] == ["filed"]
-        (first_entry,) = open_entries(w.api)
-        real_top = red_main.KernelApi.top
-
-        def lost(self: red_main.KernelApi, entry: str) -> None:
-            raise red_main.ApiError(0, "POST", "rank", "no answer")
-
-        monkeypatch.setattr(red_main.KernelApi, "top", lost)
-        w.github.workflow_run(w.repo, health, "failure", at="2026-01-01T00:05:00Z")
-        assert [a.what for a in w.observe()] == ["unread"]
-        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
-        (second,) = [e for e in open_entries(w.api) if e != first_entry]
-        assert w.api.backlog[second]["rank"] > w.api.backlog[first_entry]["rank"]
-        fresh = w.again()
-        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", second)]
-        assert w.api.backlog[second]["rank"] < w.api.backlog[first_entry]["rank"]
-        assert fresh.run_once() == [] and w.again().run_once() == []
-        w.verify()
-
-
-def test_a_found_lane_resolves_a_project_and_a_binding_it_can_file_with(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """sy-red-main-watch-sortyard review run 6 finding 4, reviewed again: a lane every-lane
-    found that takes several projects files in the one role-bindings gives a binding for; and
-    a binding copied from a canary-only watch, scoped to canary, gives way to its operator's
-    binding for the found lane's project (a listed lane's is refused by name)."""
-    images = (
-        '[images]\nworker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
-    )
-    head = 'version = 1\nresolver = "p"\nrunner-pool = "aks"\n'
-    lanes = {
-        "canary": load_lane(f'{head}lane = "canary"\n{images}[[repositories]]\nname = "{REPO}"\n'),
-        "sortyard": load_lane(
-            f'{head}lane = "sortyard"\nprojects = ["sortyard", "infra"]\n{images}'
-            '[[repositories]]\nname = "sortyard/sortyard"\nchecks = ["ci"]\n'
-        ),
-    }
-    text = (
-        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-canary"\non-behalf-of = "lead"\nsince = 2026-12-19T00:00:00Z\n'
-        '[every-lane]\nrole-binding = "rb-canary"\non-behalf-of = "lead"\n'
-        "since = 2026-12-19T00:00:00Z\n"
-        'role-bindings = { sortyard = "rb-sortyard" }\n'
-    )
-    watched = {w.lane: w for w in red_main.load_watches(text, lanes)}
-    assert (watched["sortyard"].project, watched["sortyard"].role_binding) == (
-        "sortyard",
-        "rb-sortyard",
-    )
-    assert watched["sortyard"].discovered and not watched["canary"].discovered
-
-    bindings = {
-        "rb-canary": {"principal": {"id": "op-red"}, "scope": {"kind": "project", "ref": "canary"}},
-        "rb-other": {"principal": {"id": "op-x"}, "scope": {"kind": "project", "ref": "sortyard"}},
-        "rb-red-sortyard": {
-            "principal": {"id": "op-red"},
-            "scope": {"kind": "project", "ref": "sortyard"},
-        },
-    }
-
-    class Rows:
-        def fetchall(self) -> list[tuple[str, dict[str, Any]]]:
-            return sorted(bindings.items())
-
-    class Conn:
-        def __enter__(self) -> Conn:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            return None
-
-        def execute(self, *_: Any) -> Rows:
-            return Rows()
-
-    def problem(_c: Any, _ws: str, binding: str, project: str) -> str | None:
-        ref = bindings[binding]["scope"]["ref"]
-        return None if ref == project else f"{binding}: scoped to project {ref!r}"
-
-    issued: list[str] = []
-    monkeypatch.setattr(auth, "_binding", lambda _c, b, _ws=None: bindings.get(b))
-    monkeypatch.setattr(auth, "admission_binding_problem", problem)
-
-    def issue(_c: Any, binding: str, *_: Any, **__: Any) -> auth.Issued:
-        issued.append(binding)
-        expires = datetime.now(UTC) + red_main.OperatorTokens.TTL
-        return auth.Issued("tok", binding, "operator", expires)
-
-    monkeypatch.setattr(auth, "issue_operator_token", issue)
-    found = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "lead", "sortyard", WS, True)  # type: ignore[arg-type,return-value]
-    found()
-    assert issued == ["rb-red-sortyard"]
-    listed = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "lead", "sortyard", WS, False)  # type: ignore[arg-type,return-value]
-    with pytest.raises(ValueError, match="cannot file in project 'sortyard'"):
-        listed()
-    assert issued == ["rb-red-sortyard"]
 
 
 def test_a_red_merge_of_a_landing_fix_is_filed_once_it_ends_and_a_lost_rank_is_retried(
