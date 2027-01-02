@@ -548,6 +548,23 @@ def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_r
         w.verify()
 
 
+def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered() -> None:
+    """sy-red-main-watch-sortyard review run 6, finding 8, through the observer: another red
+    run of a failing head an ended entry answered files nothing, after a restart too."""
+    with world() as w:
+        head = w.github.push(w.repo, "main")
+        run = red(w, head)
+        assert [(a.what, a.workflow, a.run) for a in w.observe()] == [("filed", CI, run)]
+        # (8) The fix ends; another red run id of the same failing head files nothing, in this
+        # observer and in a fresh one (a restart remembers nothing of its own).
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "merged", "terminal")
+        red(w, head)
+        assert w.observe() == [] and w.again().run_once() == []
+        assert triage(w.api) == [entry]
+        w.verify()
+
+
 def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

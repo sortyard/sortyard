@@ -19,6 +19,7 @@ are plain functions.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import pathlib
 from collections.abc import AsyncIterator, Mapping
@@ -663,6 +664,56 @@ def test_a_capacity_wait_is_not_ended_by_an_old_closed_gap_item() -> None:
     detail = {"head": "a" * 40, **capacity_wait(None, time.time())}
     call = {"tenant": TENANT, "item": "ITEM-21", "state": "waiting", "detail": detail}
     assert planner.wait(call) is None
+
+
+def test_planning_after_one_of_two_add_to_set_gap_items_closes_waits_on_the_other() -> None:
+    """One add-to-set answer opened a gap item for each of two needs. One closes (the lane file
+    now declares that need): planning again probes it, and waits on the other's open gap item
+    instead of asking a second decision about a need whose lane-file change is asked for."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    first, second = UNKNOWN
+    world.tasks["ITEM-22"] = (first, second)
+    question = {
+        "cause": "request",
+        "request": {"id": "r7", "answer": "add-to-set", "via": policies.CHECKED},
+        "detail": {"need": NEED, "question": {"outcome": UNKNOWN_NEED, "detail": {
+            "lane": LANE.name, "need": first, "needs": [first, second]}}},
+    }  # fmt: skip
+    detail = policies.detail(question, "add-to-set")
+    assert detail is not None
+    call = {"tenant": TENANT, "item": "ITEM-22", "state": "waiting", "detail": detail}
+    waits = planner.wait(call)  # it waits, and names the gap items the answer asked for
+    opened = {gap.need: gap for gap in gaps.all()}
+    assert waits == {"gaps": [opened[first].id, opened[second].id]}
+    assert set(opened) == {first, second}
+    gaps.close(opened[first].id)
+    # The lane file now declares the first need (its secret), which the probe finds.
+    secrets = (*LANE.secrets, first.removeprefix("secret:"))
+    declared = dataclasses.replace(LANE, secrets=secrets)
+    world.findings[first] = OK
+
+    def lookup(tenant: str, item: str) -> TaskNeeds:
+        return TaskNeeds(declared, world.tasks[item])
+
+    planner = Planner(
+        lookup=lookup,
+        probes=dict.fromkeys(KINDS, world.probe),
+        gaps=gaps,
+    )
+    planned = asyncio.run(_planned(planner, "ITEM-22", 4, waits["gaps"]))
+    assert planned["outcome"] == "gap", planned
+    assert planned["detail"]["needs"] == [second]
+    assert planned["detail"]["gaps"] == [opened[second].id]
+    assert first in world.probed and second not in world.probed
+    waited = {"tenant": TENANT, "item": "ITEM-22", "state": "waiting", "detail": planned["detail"]}
+    assert planner.wait(waited) is None  # its gap item is open
+    gaps.close(opened[second].id)
+    assert planner.wait(waited) == {
+        "outcome": "closed",
+        "detail": {"closed_gaps": [opened[second].id]},
+    }
 
 
 def test_add_to_set_joining_a_gap_item_a_build_opened_tells_the_resolver_of_the_lane_file_change() -> (  # noqa: E501
