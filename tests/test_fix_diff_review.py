@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -22,6 +23,7 @@ import pytest
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import send_request
 from sortyard.kernel.states import (
+    AUTO_DIRECT_LEVEL,
     Default,
     Limit,
     StateTable,
@@ -29,6 +31,7 @@ from sortyard.kernel.states import (
     design_stage_text,
     errors,
     load,
+    shipped,
     shipped_text,
 )
 from tests.old_tables import before_rounds
@@ -58,8 +61,34 @@ def with_auto_direct(text: str | None = None) -> str:
 AUTO = with_auto_direct()
 
 
+@pytest.fixture
+def adopts_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment names level 10 in its adopt setting: a project may adopt AUTO."""
+    from sortyard import definitions
+
+    monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(AUTO_DIRECT_LEVEL))
+
+
 def _state(w: World) -> str | None:
     return w.states().get("ITEM-1")
+
+
+async def _run(
+    tmp_path: pathlib.Path,
+    review: str,
+    check: Callable[[World, list[str]], None],
+    adopted: str | None = BEFORE_AUTO,
+) -> None:
+    actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
+    async with world(tmp_path, adopted=adopted, actions=actions) as w:  # shipped: None
+        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+        assert admitted.status == 201, admitted.body
+        service = Service(w)
+        try:
+            await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+        finally:
+            await service.kill()
+        check(w, w.path("ITEM-1"))
 
 
 def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() -> None:
@@ -449,6 +478,11 @@ def _stopped(w: World) -> bool:
 # item reaches a person, as before.
 
 
+def _decisions(w: World) -> list[dict[str, Any]]:
+    events = w.timeline("ITEM-1")
+    return [e["facts"]["decision"] for e in events if e["transition"].get("from") == "decision"]
+
+
 _LEAK = {"key": "leak", "kind": "security", "file": "fix.txt", "text": "The fix logs a token."}
 
 
@@ -509,6 +543,65 @@ def _through_hold(
 
     asyncio.run(scenario())
     return fakes, ended[0]
+
+
+@requires_postgres
+def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
+    tmp_path: pathlib.Path, adopts_auto: None
+) -> None:
+    """CASE 4. The review of the directed fix's diff holds again: the item goes to escalated,
+    the question offering the unanswered-after-fix answers, as before the key."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated", path
+        assert path.count("fixing") == 2, path
+        # The first hold: the table's direct; the second: a person, as before the key.
+        sources = [(d["answer"], d["source"]) for d in _decisions(w)]
+        assert sources[0] == ("direct", "table") and sources[1][0] == "escalate", sources
+        assert [d["question"]["outcome"] for d in _decisions(w)[:2]] == [
+            "unanswered-after-fix", "unanswered-after-fix",
+        ]  # fmt: skip
+        item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+        offered = shipped().states["decision"].answers["unanswered-after-fix"]
+        assert set(offered) <= set(item["question"]["answers"]), item["question"]
+
+    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=AUTO))
+
+
+def test_only_a_report_the_lane_proves_whole_is_answered_by_the_tables_direct() -> None:
+    """R9, from the worker's report to the decision: a review result that counts what it left
+    out (the current worker says `dropped: 0`) is proven whole, and its hold goes back to fixing;
+    one from a worker before the count (no `dropped`: it may have trimmed texts and kept every
+    key) is not, nor one that only claims to be, and its hold goes to a person."""
+    from sortyard.lane.worker import fix_diff_bounded, outcome_of
+    from sortyard.services import worker as entry
+
+    verdict = {"verdict": "findings", "findings": [_LEAK]}
+    sent = entry._verdict(json.dumps(verdict), HELD)
+    assert sent["dropped"] == 0, sent  # the current worker says so, 0 too
+    legacy = {k: v for k, v in sent.items() if k != "dropped"}
+    takes = ["unanswered-after-fix"]
+    held_by: dict[str, Any] = {}
+    for name, result in (
+        ("counted", sent),
+        ("legacy", legacy),
+        ("claimed", {**legacy, "whole": "digest"}),
+        ("cut", {**sent, "dropped": 2}),
+    ):
+        read = outcome_of("reviewing", json.dumps(result), 0.0)
+        assert read is not None and read["outcome"] == "findings", (name, read)
+        held = fix_diff_bounded(read, [], takes)
+        assert held is not None and held["outcome"] == "unanswered-after-fix", (name, held)
+        held_by[name] = held
+    assert held_by["counted"]["detail"]["whole"] == "count"
+    for name in ("legacy", "claimed", "cut"):
+        assert "whole" not in held_by[name]["detail"], (name, held_by[name])
+    fakes, ended = _through_hold(load(AUTO), held_by["counted"])
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+    for name in ("legacy", "claimed", "cut"):
+        fakes, ended = _through_hold(load(AUTO), held_by[name])
+        assert ended == "escalated" and fakes.states().count("fixing") == 1, name
 
 
 class _KeptLog:
@@ -975,3 +1068,28 @@ def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran() -> None
     states = fakes.states()
     assert states.count("fixing") == 2, states  # the base's path: its default sent a fix
     assert states[states.index("waiting") + 1] == "fixing", states
+
+
+def test_a_person_only_result_goes_to_a_person_whatever_the_table_lists_for_auto_direct() -> None:
+    """R9 (person-only-auto-direct-bypass): person-only first, always. A level 10 table whose
+    decision lists unrunnable in auto-direct, and a newly recorded fix-diff result with a whole
+    security finding marked person_only: the decision checks the mark before auto-direct, any
+    policy or default, so no second fixer is dispatched and the item goes to a person. The same
+    for a marked unanswered-after-fix, which the table would otherwise answer direct."""
+    table = load(AUTO)
+    decision = table.states["decision"]
+    listed = replace(decision, auto_direct=("unanswered-after-fix", "unrunnable"))
+    table = replace(table, states={**table.states, "decision": listed})
+    assert table.version == AUTO_DIRECT_LEVEL
+    for outcome in ("unrunnable", "unanswered-after-fix"):
+        held = _held()
+        held["outcome"] = outcome
+        held["detail"][policies.PERSON_ONLY_MARK] = True
+        for policy in (_DIRECTS, None):
+            fakes, ended = _through_hold(table, held, policy=policy)
+            states = fakes.states()
+            assert ended == "escalated", states
+            assert states.count("fixing") == 1 and len(fakes.calls_for("fixing")) == 1, states
+    # Unmarked, the same table still answers the hold direct itself (CASE 1).
+    fakes, ended = _through_hold(table, _held())
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
