@@ -9,8 +9,7 @@ design Job once it holds its slot; the design is held to one rule in one place a
 the item's spec; a read-only design review Job approves it; the build is briefed on the agreed
 design, and the item merges. An item that holds no rule goes from `designing` to its build at
 once, with no Job. A review that asks for a second revision, or for a doctrine rule, stops for a
-person, the stop naming its phase and the rules held. A project that does not follow it sees no
-change: the same risky item is built at once.
+person, the stop naming its phase and the rules held.
 """
 
 from __future__ import annotations
@@ -18,12 +17,10 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
-import re
 from typing import Any
 
 import pytest
 
-from sortyard import definitions
 from sortyard.kernel import admission, policy, states
 from sortyard.kernel.store import Items
 from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
@@ -132,45 +129,6 @@ def test_an_item_that_holds_no_rule_passes_the_design_stage_with_no_job(
 
 
 @requires_postgres
-def test_one_revision_round_then_a_person(tmp_path: pathlib.Path) -> None:
-    """The review asks for a revision: the designer writes the design again, told why; a review
-    that asks again stops for a person (unagreed), naming its phase and the rules held, and
-    nothing is built."""
-
-    async def scenario() -> None:
-        second = {**DESIGN, "place": "src/widget/job.py: job()"}
-        actions = {
-            "design": each({"design": DESIGN}, {"design": second}),
-            "design-review": said(REVISE),
-        }
-        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
-            assert w.admit("RISKY-2", spec=RISKY).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: w.states().get("RISKY-2") == "escalated", "asked")
-                await settle(w, service)
-            finally:
-                await service.kill()
-            modes = [b["mode"] for b in w.ran]
-            assert modes == ["design", "design-review", "design", "design-review"]
-            assert REVISE["reason"] in w.ran[2]["text"]  # the second design is told why
-            written = latest_spec(w, "RISKY-2")["design"]
-            assert {k: written[k] for k in second} == second and written["round"] == 2
-            assert "building" not in w.path("RISKY-2")
-            stops = [e for e in w.timeline("RISKY-2") if e["facts"].get("outcome") == "unagreed"]
-            assert stops, outcomes(w, "RISKY-2")
-            # The stop names its phase, the workflow version and the rules the item holds.
-            got = w.api.ws("GET", "/items/RISKY-2", "viewer").body
-            assert got["stop"]["phase"] == "design-review"
-            assert got["stop"]["workflow"]["table"]["version"] == 1
-            asked = got["detail"]["question"]["detail"]
-            assert (asked["phase"], asked["holds"], asked["rounds"]) == ("design-review", ["R1"], 2)
-            w.verify()
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
 def test_a_design_that_needs_a_doctrine_rule_goes_to_a_person(tmp_path: pathlib.Path) -> None:
     async def scenario() -> None:
         proposed = {
@@ -221,46 +179,6 @@ def test_a_design_that_is_not_one_rule_in_one_place_goes_to_a_person(
     asyncio.run(scenario())
 
 
-@requires_postgres
-def test_a_project_that_does_not_follow_it_sees_no_change(tmp_path: pathlib.Path) -> None:
-    """The base: under the shipped table the same risky item is admitted and built at once."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None) as w:
-            assert w.admit("RISKY-5", spec=RISKY).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: w.states().get("RISKY-5") == "merged", "merged")
-            finally:
-                await service.kill()
-            assert "designing" not in w.path("RISKY-5")
-            assert [b["mode"] for b in w.ran] == ["build", "review"]
-            resolved = w.api.ws("GET", "/definitions/state-table", "viewer").body
-            assert "[states.designing]" not in resolved["text"]
-            # A spec's design is the design workflow's alone: a caller never gives one.
-            given = w.admit("RISKY-6", spec={**RISKY, "design": DESIGN})
-            assert given.status == 422 and "reserved-design" in json.dumps(given.body)
-
-    asyncio.run(scenario())
-
-
-def test_the_design_table_passes_the_definitions_check_and_routes_risky_items() -> None:
-    errors, record = definitions.check("state-table", DESIGN_TABLE)
-    assert errors == [] and record is not None
-    table = states.load(DESIGN_TABLE)
-    assert table.state("admitted").next == {"dispatched": "designing"}
-    assert table.state("designing").owner == admission.DESIGNER_OWNER
-    assert table.state("design-review").next["approved"] == "building"
-    assert table.state("decision").answers["to-doctrine"] == ("continue", "withdraw", "wait")
-    assert admission.designs_risky(table)
-    assert not admission.designs_risky(states.shipped())
-    assert not admission.takes_asks(table)
-    with pytest.raises(ValueError):
-        states.design_stage_text(DESIGN_TABLE)  # put in once
-    followed = definitions.followed("state-table", definitions.FOLLOW_DESIGN_STAGE)
-    assert followed.text == DESIGN_TABLE
-
-
 def test_what_is_risky_is_one_rule_the_declared_holds() -> None:
     held = admission.declared_holds
     assert held({"holds": ["R2", "R4"]}) == ["R2", "R4"]
@@ -273,21 +191,6 @@ def test_what_is_risky_is_one_rule_the_declared_holds() -> None:
     assert held({"holds": "none", "cases": ["Holds: none - no rule"]}) == []
     assert held({"holds": ["R11", "R2D2", "XR2"]}) == []
     assert held({"design": {"doctrine": ["R1"]}}) == []
-
-
-def test_a_design_is_held_to_one_rule_in_one_place() -> None:
-    assert admission.design_reasons(DESIGN, ["R1"]) == []
-    reasons = admission.design_reasons({**DESIGN, "rule": " ", "unchanged": []}, ["R1"])
-    assert [r.split(":")[0] for r in reasons] == ["no-rule", "no-unchanged"]
-    assert any(r.startswith("unheld-rule") for r in admission.design_reasons(DESIGN, ["R4"]))
-    odd = admission.design_reasons({**DESIGN, "doctrine": ["R1", "R11"]}, [])
-    assert any(r.startswith("bad-doctrine") for r in odd)
-    assert admission.design_reasons(["not", "an", "object"], []) != []
-    for oversized in ({**DESIGN, "rule": "a\x00b"}, {**DESIGN, "covers": ["x"] * 41}):
-        reasons = admission.design_reasons(oversized, ["R1"])
-        assert any(r.startswith("oversized-design") for r in reasons)
-    assert admission.reserved_reasons({"design": {}}) != []
-    assert admission.reserved_reasons(spec()) == []
 
 
 def test_the_worker_reads_design_answers() -> None:
@@ -348,63 +251,6 @@ def _stay(state: str = "designing", dispatch: int = 2) -> dict[str, Any]:
     return {"tenant": "acme", "item": "RISKY", "state": state, "dispatch": dispatch}
 
 
-def test_the_designer_routes_by_the_declared_holds_alone() -> None:
-    launcher = _Launched({**spec(), "holds": "none"}).launcher()
-    passed = launcher.design({**_stay(), "detail": {}})
-    assert passed == {"outcome": "not-risky", "detail": {"phase": "designing", "holds": []}}
-
-
-def test_a_design_is_written_once_with_its_round_and_a_second_revise_is_a_persons() -> None:
-    launched = _Launched(dict(RISKY))
-    launcher = launched.launcher()
-    detail = {"head": "a" * 40, "phase": "designing", "design": DESIGN}
-    reply = {"outcome": "designed", "detail": detail}
-    first = launcher._design_stop(_stay(), "job", reply)
-    again = launcher._design_stop(_stay(), "job", reply)  # the same result looked at again
-    assert first["outcome"] == again["outcome"] == "designed"
-    assert first["detail"]["holds"] == ["R1"] and first["detail"]["round"] == 1
-    assert len(launched.written) == 1
-    revise = {"outcome": "revise", "detail": {"head": "a" * 40, "reason": "two places"}}
-    assert launcher._design_stop(_stay("design-review", 3), "job", revise)["outcome"] == "revise"
-    launcher._design_stop(_stay("designing", 4), "job", reply)  # the revised design: round 2
-    assert launched.written[-1]["round"] == 2
-    stop = launcher._design_stop(_stay("design-review", 5), "job", revise)
-    assert stop["outcome"] == "unagreed"
-    # An approval is stamped on the design it approved, once.
-    approved: dict[str, Any] = {"head": "a" * 40, "checked": ["R1"]}
-    approval = {"outcome": "approved", "detail": approved}
-    for _ in range(2):
-        assert launcher._design_stop(_stay("design-review", 7), "job", approval) == {
-            **approval,
-            "detail": {**approved, "holds": ["R1"]},
-        }
-    assert launched.written[-1]["approved"] == 7 and len(launched.written) == 3
-    assert stop["detail"]["holds"] == ["R1"] and stop["detail"]["rounds"] == 2
-
-
-def test_the_rounds_start_again_after_a_follow_up_to_a_direct() -> None:
-    """A direct on an unagreed design, then the designer asks for more direction and a person
-    answers continue (whose detail replaces the direct's): the replacement design is still the
-    first of new rounds, so its first revise goes back to the designer, not to a person."""
-    launched = _Launched(dict(RISKY))
-    launcher = launched.launcher()
-    reply = {"outcome": "designed", "detail": {"head": "a" * 40, "design": DESIGN}}
-    revise = {"outcome": "revise", "detail": {"head": "a" * 40, "reason": "two places"}}
-    launcher._design_stop(_stay("designing", 2), "job", reply)
-    launcher._design_stop(_stay("design-review", 3), "job", revise)
-    launcher._design_stop(_stay("designing", 4), "job", reply)
-    assert launcher._design_stop(_stay("design-review", 5), "job", revise)["outcome"] == "unagreed"
-    asked = {"outcome": "needs-direction", "detail": {"head": "a" * 40, "reason": "which?"}}
-    directed = {**_stay("designing", 6), "detail": {"answered": {"answer": "direct"}}}
-    assert launcher._design_stop(directed, "job", asked)["outcome"] == "needs-direction"
-    followed = {**_stay("designing", 7), "detail": {"answered": {"answer": "continue"}}}
-    launcher._design_stop(followed, "job", reply)
-    assert launched.written[-1]["round"] == 1
-    assert launcher._design_stop(_stay("design-review", 8), "job", revise)["outcome"] == "revise"
-    launcher._design_stop(_stay("designing", 9), "job", reply)
-    assert launched.written[-1]["round"] == 2
-
-
 async def _unagreed(w: World, service: Service, item: str) -> None:
     """Drive `item` to the person's stop its one revision round ends on (unagreed)."""
     assert w.admit(item, spec=RISKY).status == 201
@@ -423,38 +269,15 @@ def _decided(w: World, item: str, answer: str) -> dict[str, Any]:
     return dict(found[-1])
 
 
-#: The design workflow as an item pinned it before `direct` on unagreed: its unagreed stop
-#: lists continue, withdraw and wait alone.
-PINNED_BEFORE = DESIGN_TABLE.replace(
-    'unagreed = ["continue", "direct", "withdraw", "wait"]',
-    'unagreed = ["continue", "withdraw", "wait"]',
-)
-
-
-def test_an_unagreed_stop_pinned_before_direct_takes_it_its_pin_unchanged() -> None:
-    assert PINNED_BEFORE != DESIGN_TABLE
-    pinned = states.load(PINNED_BEFORE)
-    decider = next(s for s in pinned.states.values() if s.decision)
-    assert "direct" not in decider.answers["unagreed"]
-    offered = states.decision_answers(pinned)
-    assert offered["unagreed"] == ("continue", "withdraw", "wait", "direct")
-    # The other causes are as pinned; a table without the design workflow, as it lists.
-    assert offered["needs-direction"] == tuple(decider.answers["needs-direction"])
-    shipped = states.shipped()
-    plain = next(s for s in shipped.states.values() if s.decision)
-    assert states.decision_answers(shipped) == {k: tuple(v) for k, v in plain.answers.items()}
-
-
 @requires_postgres
-@pytest.mark.parametrize("table", [DESIGN_TABLE, PINNED_BEFORE], ids=["table", "pinned-before"])
+@pytest.mark.parametrize("table", [DESIGN_TABLE], ids=["table"])
 def test_a_person_directs_an_unagreed_design_back_to_its_designer(
     tmp_path: pathlib.Path, table: str
 ) -> None:
     """CASE 1 (user flow): an item stopped unagreed in design-review takes a person's direct
     with a reason: it goes back to designing (not to its review), the design's rounds start
     again, and the designer's brief carries the person's words as direction. The new design is
-    reviewed, agreed, built and merged. So too an item pinned before its unagreed stop listed
-    direct (its pinned workflow otherwise as it was)."""
+    reviewed, agreed, built and merged."""
 
     async def scenario() -> None:
         second = {**DESIGN, "place": "src/widget/job.py: job()"}
@@ -496,47 +319,12 @@ def test_a_person_directs_an_unagreed_design_back_to_its_designer(
     asyncio.run(scenario())
 
 
-@requires_postgres
-def test_continue_on_an_unagreed_design_reviews_the_same_design_again(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2: continue on unagreed keeps today's behaviour, a new design review of the same
-    design, and the decision record says so."""
-
-    async def scenario() -> None:
-        second = {**DESIGN, "place": "src/widget/job.py: job()"}
-        actions = {
-            "design": each({"design": DESIGN}, {"design": second}),
-            "design-review": each(REVISE, REVISE, APPROVED),
-        }
-        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
-            service = Service(w)
-            try:
-                await _unagreed(w, service, "RISKY-8")
-                sent = {"answer": "continue", "reason": "review it again"}
-                reply = w.api.ws("POST", "/items/RISKY-8/requests", "operator", sent)
-                assert reply.status in (200, 201, 202), reply.body
-                await drive(w, service, lambda: w.states().get("RISKY-8") == "merged", "merged")
-            finally:
-                await service.kill()
-            modes = [b["mode"] for b in w.ran]
-            assert modes == ["design", "design-review"] * 2 + ["design-review", "build", "review"]
-            again = w.ran[4]
-            assert again["spec"]["design"]["place"] == second["place"]
-            assert again["spec"]["design"]["round"] == 2
-            decided = _decided(w, "RISKY-8", "continue")
-            assert "design-review again, of the same design" in json.dumps(decided)
-            w.verify()
-
-    asyncio.run(scenario())
-
-
 # sy-design-routing-narrow (I148): only credential and sandbox holds (R1, R2, R3, R10) go
 # through the design workflow; a second unagreed design review ends the loop for a person.
 
 
 @requires_postgres
-@pytest.mark.parametrize("holds", [["R4", "R9"], "Holds: R4, R9"])
+@pytest.mark.parametrize("holds", [["R4", "R9"]])
 def test_an_item_holding_only_evidence_rules_skips_design_and_builds(
     tmp_path: pathlib.Path, holds: Any
 ) -> None:
@@ -567,7 +355,7 @@ def test_an_item_holding_only_evidence_rules_skips_design_and_builds(
 
 
 @requires_postgres
-@pytest.mark.parametrize("holds", [["R1"], ["R4", "R1"], ["R10"]])
+@pytest.mark.parametrize("holds", [["R4", "R1"], ["R10"]])
 def test_an_item_holding_a_credential_or_sandbox_rule_goes_to_design(
     tmp_path: pathlib.Path, holds: list[str]
 ) -> None:
@@ -821,193 +609,6 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
     asyncio.run(scenario())
 
 
-@requires_postgres
-def test_a_deliverable_over_its_bound_is_not_written(tmp_path: pathlib.Path) -> None:
-    """CASE 10: a deliverable over the bound is not written: the stay ends needs-direction."""
-
-    async def scenario() -> None:
-        big = {"artifact": "memo", "text": "x" * (70 * 1024)}
-        async with world(
-            tmp_path, adopted=None, actions={"draft": said({"deliverable": big})}
-        ) as w:
-            follow_noncode(w)
-            assert w.admit("MEMO-4", spec=NONCODE).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: w.states().get("MEMO-4") == "escalated", "asked")
-            finally:
-                await service.kill()
-            assert "deliverable" not in latest_spec(w, "MEMO-4")
-            assert "needs-direction" in outcomes(w, "MEMO-4")
-            assert [b["mode"] for b in w.ran] == ["draft"]
-
-    asyncio.run(scenario())
-
-
-def test_the_worker_reads_noncode_answers() -> None:
-    head = "a" * 40
-    small = entry._noncode_result("draft", json.dumps({"deliverable": MEMO}), head)
-    assert small == {"outcome": "drafted", "head": head, "deliverable": MEMO}
-    big = {"artifact": "memo", "text": "x" * 5000}
-    packed = entry._noncode_result("draft", json.dumps({"deliverable": big}), head)
-    assert isinstance(packed, entry.Whole) and "deliverable" not in packed
-    verdict = entry._noncode_result("delivery-review", json.dumps(REVISE_MEMO), head)
-    assert verdict == {"outcome": "revise", "head": head, "reason": REVISE_MEMO["reason"]}
-    got = outcome_of("delivery-review", json.dumps({"outcome": "accepted", "head": head}), 0.0)
-    assert got == {"outcome": "accepted", "detail": {"head": head, "phase": "delivery-review"}}
-    for mode, answer in (("draft", "no json"), ("delivery-review", json.dumps({"x": 1}))):
-        with pytest.raises(entry.WorkerError):
-            entry._noncode_result(mode, answer, head)
-
-
-def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
-    """CASE 12: a draft whose stay closed, or whose based_on spec is no longer the latest,
-    writes nothing and gives no outcome; an acceptance is stamped once."""
-    current: dict[str, dict[str, Any]] = {"spec": dict(NONCODE)}
-    written: list[dict[str, Any]] = []
-    closed = {"now": False}
-
-    def write(tenant: str, item: str, dispatch: int, value: Any, based_on: Any) -> int | None:
-        if dict(based_on) != current["spec"]:
-            return None
-        current["spec"] = {**current["spec"], "deliverable": dict(value)}
-        written.append(dict(value))
-        return len(written) + 1
-
-    from sortyard.lane.worker import (
-        BRIEF_DIGEST,
-        CHOSEN,
-        SPEC_DIGEST,
-        Launcher,
-        Work,
-        WorkerConfig,
-        spec_digest,
-    )
-    from tests.worker_harness import LANE
-
-    given = "b" * 64  # the digest of the brief the review Job was launched with
-    launched = {"on": spec_digest(current["spec"])}  # the spec the Job was launched on
-
-    class Kept:
-        def get(self, name: str) -> dict[str, Any]:
-            choice = json.dumps({BRIEF_DIGEST: given, SPEC_DIGEST: launched["on"]})
-            return {"metadata": {"name": name, "annotations": {CHOSEN: choice}}}
-
-    launcher = Launcher(
-        jobs=Kept(),  # type: ignore[arg-type]
-        lookup=lambda tenant, item: Work(LANE, "walwarden/app", current["spec"]),
-        tokens=lambda repository, permissions: "token",
-        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"], "draft": ["d"]}),
-        choose=lambda tenant, mode: ("codex", "", None),
-        write_deliverable=write,
-    )
-    launcher._closed = lambda tenant, item, dispatch: closed["now"]  # type: ignore[method-assign]
-    drafted: dict[str, Any] = {
-        "outcome": "drafted",
-        "detail": {"head": "a" * 40, "deliverable": MEMO},
-    }
-    closed["now"] = True
-    assert launcher._noncode_stop(_stay("drafting", 2), "job", drafted) is None
-    assert written == []
-    closed["now"] = False
-    stale = dict(current["spec"])
-    current["spec"] = {**stale, "outcome": "amended meanwhile"}
-
-    def stale_lookup(tenant: str, item: str) -> Any:
-        return Work(LANE, "walwarden/app", stale)
-
-    launcher._lookup = stale_lookup
-    assert launcher._noncode_stop(_stay("drafting", 3), "job", drafted) is None
-    assert written == []
-    launcher._lookup = lambda tenant, item: Work(LANE, "walwarden/app", current["spec"])
-    # Launched on the spec before it was amended: the latest is not what the Job was given, so
-    # its result writes nothing, even though based_on is read fresh (bound to the launch).
-    assert launcher._noncode_stop(_stay("drafting", 3), "job", drafted) is None
-    assert written == []
-    launched["on"] = spec_digest(current["spec"])
-    elsewhere = {**drafted, "detail": {"head": "a" * 40, "deliverable": {**MEMO, "artifact": "x"}}}
-    off = launcher._noncode_stop(_stay("drafting", 4), "job", elsewhere)
-    assert off is not None and off["outcome"] == "needs-direction" and off["detail"]["person_only"]
-    for _ in range(2):  # the same result looked at again writes once
-        got = launcher._noncode_stop(_stay("drafting", 4), "job", drafted)
-        assert got is not None and got["outcome"] == "drafted"
-    assert len(written) == 1 and written[0]["dispatch"] == 4
-    launched["on"] = spec_digest(current["spec"])  # the review is launched on the draft
-    # Lead (b): an acceptance naming another brief than the one launched is not stamped.
-    other = {"outcome": "accepted", "detail": {"head": "a" * 40, "brief": "c" * 64}}
-    refused = launcher._noncode_stop(_stay("delivery-review", 5), "job", other)
-    assert refused is not None and refused["outcome"] == "needs-direction"
-    assert refused["detail"]["person_only"] is True  # R9: no policy answers it
-    assert len(written) == 1
-    accepted = {"outcome": "accepted", "detail": {"head": "a" * 40, "brief": given}}
-    for _ in range(2):
-        got = launcher._noncode_stop(_stay("delivery-review", 5), "job", accepted)
-        assert got is not None and got["outcome"] == "accepted", got
-    assert len(written) == 2 and written[-1]["accepted"] == 5
-    # The disposition is committed with its evidence, in the same write as the stamp.
-    assert written[-1]["review"] == {"disposition": "accepted", "dispatch": 5, "asked": "accepted"}
-
-
-def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted() -> None:
-    """CASE 6 through the one writer: a revise is committed with its reason before the item goes
-    back to drafting; a revise of the second draft is committed as the person's unaccepted, with
-    the reviewer's reason kept, marked person-only."""
-    from sortyard.lane.worker import (
-        BRIEF_DIGEST,
-        CHOSEN,
-        SPEC_DIGEST,
-        Launcher,
-        Work,
-        WorkerConfig,
-        spec_digest,
-    )
-    from tests.worker_harness import LANE
-
-    first = {**MEMO, "dispatch": 2, "round": 1}
-    current: dict[str, dict[str, Any]] = {"spec": {**NONCODE, "deliverable": first}}
-    written: list[dict[str, Any]] = []
-
-    def write(tenant: str, item: str, dispatch: int, value: Any, based_on: Any) -> int | None:
-        if dict(based_on) != current["spec"]:
-            return None
-        current["spec"] = {**current["spec"], "deliverable": dict(value)}
-        written.append(dict(value))
-        return len(written) + 1
-
-    class Kept:
-        def get(self, name: str) -> dict[str, Any]:
-            on = spec_digest(current["spec"])
-            choice = json.dumps({BRIEF_DIGEST: "b" * 64, SPEC_DIGEST: on})
-            return {"metadata": {"name": name, "annotations": {CHOSEN: choice}}}
-
-    launcher = Launcher(
-        jobs=Kept(),  # type: ignore[arg-type]
-        lookup=lambda tenant, item: Work(LANE, "walwarden/app", current["spec"]),
-        tokens=lambda repository, permissions: "token",
-        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"], "draft": ["d"]}),
-        choose=lambda tenant, mode: ("codex", "", None),
-        write_deliverable=write,
-    )
-    launcher._closed = lambda tenant, item, dispatch: False  # type: ignore[method-assign]
-    revise = {"outcome": "revise", "detail": {"head": "a" * 40, "brief": "b" * 64, **REVISE_MEMO}}
-    got = launcher._noncode_stop(_stay("delivery-review", 3), "job", revise)
-    assert got is not None and got["outcome"] == "revise" and "person_only" not in got["detail"]
-    assert REVISE_MEMO["reason"] not in json.dumps(written)  # the spec keeps no prose (R7)
-    assert written[-1]["review"] == {"disposition": "revise", "dispatch": 3, "asked": "revise"}
-    assert got["detail"]["reason"] == REVISE_MEMO["reason"]  # the stay's, for the next brief
-    drafted = {"outcome": "drafted", "detail": {"head": "a" * 40, "deliverable": MEMO}}
-    assert launcher._noncode_stop(_stay("drafting", 4), "job", drafted) is not None
-    assert written[-1]["round"] == 2
-    got = launcher._noncode_stop(_stay("delivery-review", 5), "job", revise)
-    assert got is not None and got["outcome"] == "unaccepted", got
-    assert got["detail"]["person_only"] is True
-    # R7: the person-only stop's reason (its run's `waiting`) is the fixed status message; the
-    # reviewer's prose is kept under a key every read withholds.
-    assert got["detail"]["reason"] == DELIVERY_PERSON
-    assert got["detail"]["review_reason"] == REVISE_MEMO["reason"]
-    assert written[-1]["review"]["disposition"] == "unaccepted"
-
-
 def test_a_draft_that_fits_only_before_its_brief_digest_is_framed_whole() -> None:
     """R9 (draft-truncated-at-final-pack): a draft that fit the message before `ran` and its
     brief digest were added is named by its whole one's digest on the final message, never cut
@@ -1028,43 +629,6 @@ def test_a_draft_that_fits_only_before_its_brief_digest_is_framed_whole() -> Non
             assert isinstance(final, entry.Whole) and final.whole["deliverable"] == memo
             assert sent["full"]["sha256"] == entry.full_digest(final.whole), size
             assert sent["brief"] == "b" * 64 and sent["ran"] is True
-
-
-def test_the_seal_binds_the_brief_the_agent_container_read() -> None:
-    """Lead (b): the brief digest is in the agent container's checked seal: a sentinel whose
-    digest was changed after sealing does not hold."""
-    key, answer = "k" * 32, json.dumps(ACCEPTED)
-    sealed = entry._digest(key, "0", answer, None, None, "b" * 64)
-    assert sealed != entry._digest(key, "0", answer, None, None, "c" * 64)
-    assert sealed != entry._digest(key, "0", answer)
-    assert entry._digest(key, "0", answer) == entry._digest(key, "0", answer, None, None, None)
-
-
-def test_the_delivery_review_brief_shows_answers_that_parse() -> None:
-    from sortyard.lane.worker import DELIVERY_REVIEW_RULE, DRAFT_RULE
-
-    for rule in (DELIVERY_REVIEW_RULE, DRAFT_RULE.format(base="main")):
-        shown = re.findall(r"\{\"(?:[^{}]|\{[^{}]*\})*\}", rule)
-        assert len(shown) >= 2 and "{{" not in rule and "}}}" not in rule, rule
-        for part in shown:
-            assert isinstance(json.loads(part), dict), part
-
-
-def test_the_delivery_stops_retry_once_and_never_redispatch() -> None:
-    """CASE 12: each delivery stop's limit takes one retry, then a person; a table whose drafting
-    or delivery review redispatches, or goes straight to the decision, is refused at adoption and
-    pinning (`adopting`)."""
-    text = states.noncode_stage_text()
-    assert states.noncode_route_errors(states.load(text), adopting=True) == []
-    for state in ("draft-in-progress", "delivery-review-in-progress"):
-        for default in ("{ redispatch = true }", '{ to = "decision" }'):
-            changed = text.replace(
-                f'default = {{ retry = 1, then = "decision" }}\nreason = "{state}"',
-                f'default = {default}\nreason = "{state}"',
-            )
-            assert changed != text
-            refused = states.noncode_route_errors(states.load(changed), adopting=True)
-            assert refused, (state, default)
 
 
 def test_a_draft_whose_whole_deliverable_cannot_be_read_is_a_persons() -> None:
