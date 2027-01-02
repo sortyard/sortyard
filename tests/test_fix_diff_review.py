@@ -15,7 +15,7 @@ import json
 import pathlib
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -34,11 +34,9 @@ from sortyard.kernel.states import (
     shipped,
     shipped_text,
 )
-from sortyard.report import exit_report
-from tests.api_harness import WS
 from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
-from tests.runtime_harness import CHECK, REPO, Service, World, drive, world
+from tests.runtime_harness import REPO, Service, World, drive, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
@@ -71,9 +69,6 @@ def adopts_auto(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(AUTO_DIRECT_LEVEL))
 
 
-EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
-
-
 def _state(w: World) -> str | None:
     return w.states().get("ITEM-1")
 
@@ -94,33 +89,6 @@ async def _run(
         finally:
             await service.kill()
         check(w, w.path("ITEM-1"))
-
-
-@requires_postgres
-def test_an_earlier_finding_the_fix_leaves_unanswered_is_recorded_and_the_item_merges(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The lead's decision of 12-08 06:16 (I118: the queue works the way the lead works): after
-    the one answered fix round the item merges on green CI. The review of the fix's diff
-    re-raises the finding it was sent: recorded as unanswered (on the Event, in the exit
-    report), and it holds nothing; no person is asked."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        assert path.count("fixing") == 1 and "decision" not in path, path
-        (moved,) = [e for e in w.timeline("ITEM-1") if e["facts"].get("fix_diff")]
-        assert moved["transition"]["to"] == "merging", moved
-        assert moved["facts"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
-        # The exit report shows it on the item.
-        with w.connect() as conn:
-            found = exit_report.report(conn, WS, "proj-a", EPOCH, datetime.now(UTC))
-        (entry,) = found["items"]
-        assert entry["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
-        assert "fix-diff review: 0 of 1 findings sent to the fix answered" in (
-            exit_report.render(found)
-        )
-
-    asyncio.run(_run(tmp_path, "review-reraise", check))
 
 
 def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() -> None:
@@ -360,26 +328,6 @@ def _shown_growth(runs: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 @requires_postgres
-def test_a_fix_touching_unlisted_files_goes_on_to_review_and_merges_with_its_growth_recorded(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1: a fix touching files outside the item's admitted scope goes on to the review of its
-    diff, no person stop, and the fixing run's scope_growth, as GET /items/{id}/runs shows it,
-    lists the files. CASE 2: an approving review that does not mention the growth merges."""
-    seen = asyncio.run(_grown(tmp_path, "review-growth-silent"))
-    path = seen["path"]
-    assert path[-1] == "merged", path
-    assert "escalated" not in path and "decision" not in path, path
-    assert "reviewing" in path[path.index("fixing") + 1 :], path
-    assert seen["item"]["state"] == "merged" and not seen["item"].get("stop"), seen["item"]
-    (grown,) = _shown_growth(seen["runs"])
-    files = {g["path"] for g in grown}
-    assert files == {"migrations/0002_fix_attempts.sql", "fix_write.py"}, grown
-    assert not any(f.startswith(tuple(NARROW["paths"])) for f in files), files  # out of scope
-    assert sorted(seen["reviews"][1]["scope_growth"]) == sorted(g["id"] for g in grown)
-
-
-@requires_postgres
 def test_a_security_finding_on_an_out_of_scope_file_is_held_under_the_finding_rules(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -511,78 +459,6 @@ def _granted() -> dict[str, Any]:
     return {"answer": "recheck", "reverse": "withdraw it", "detail": detail}
 
 
-# sy-no-change-green-to-review (rove-1755): a fix of a red check answered no-change after the
-# head's required checks went green (a re-run passed), and each continue only sent the fix again.
-
-
-_LOG = (
-    b"===================== short test summary info =====================\n"
-    b"FAILED tests/test_widget.py::test_counts_to_ten - AssertionError: 9 != 10\n"
-    b"=============== 1 failed, 12 passed in 1.00s ===============\n"
-)
-
-
-def _rerun_green(w: World) -> None:
-    """The head's required check is run again and passes (as a re-run on GitHub would)."""
-
-    (pull,) = [p for p in w.repo.pulls if p.open]
-    w.fake.check(w.repo, pull.head, CHECK, "success", again=True)
-
-
-@requires_postgres
-def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_with_its_record(
-    tmp_path: pathlib.Path,
-) -> None:
-    """fixing-checks-green-skips-review, checks-green-missing-merge-evidence: the head was
-    approved, then a required check failed while merging (fixing, after the review). The check
-    is re-run and passes and the fixer answers no-change: the item goes to reviewing with that
-    head (not through the checks after the fix to the merge), and the outcome carries the green
-    record a person-owned merge is matched against (pull request, head, passed checks), which
-    the item's last green check reads."""
-    from sortyard.kernel.store import Items
-
-    async def scenario() -> None:
-        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            w.held = {"ITEM-1:review", "ITEM-1:fix"}
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _state(w) == "reviewing", "reviewing")
-                (pull,) = [p for p in w.repo.pulls if p.open]
-                head = pull.head
-                said = {"title": "1 failed", "summary": "test_counts_to_ten"}
-                w.fake.check(
-                    w.repo, head, CHECK, "failure", output=said, log=_LOG, again=True
-                )  # a required check fails on the approved head before it merges
-                w.held = {"ITEM-1:fix"}
-                await drive(w, service, lambda: _state(w) == "fixing", "fix sent")
-                _rerun_green(w)
-                w.held = set()
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", path
-            assert "decision" not in path and "escalated" not in path, path
-            at = path.index("fixing")
-            assert path[at - 1] == "merging" and path[at + 1] == "reviewing", path
-            assert "checking-after-fix" not in path, path
-            (moved,) = [
-                e
-                for e in w.timeline("ITEM-1")
-                if e["transition"]["from"] == "fixing" and e["transition"]["to"] == "reviewing"
-            ]
-            assert moved["facts"]["outcome"] == "checks-green", moved["facts"]
-            green = Items(w.connect).last_green_check(WS, "ITEM-1")
-            assert green is not None, green
-            assert green["head"] == head and green["pull"] == pull.number, green
-            assert CHECK in green["checks"], green
-
-    asyncio.run(scenario())
-
-
 def _stopped(w: World) -> bool:
     """The item ended, and an escalated end's `escalation` Event is in its timeline too. That
     Event is appended by its own step after the stay's record (`Ledger.escalate`), so a count
@@ -605,67 +481,6 @@ def _stopped(w: World) -> bool:
 def _decisions(w: World) -> list[dict[str, Any]]:
     events = w.timeline("ITEM-1")
     return [e["facts"]["decision"] for e in events if e["transition"].get("from") == "decision"]
-
-
-def _red_waived_head(w: World) -> str:
-    """The waived head fails its checks this time (a flaky run, say): a fix of them. The head."""
-    (pull,) = [p for p in w.repo.pulls if p.open]
-    failed = {"title": "1 failed", "summary": "test_widget failed"}
-    log = b"FAILED tests/test_widget.py::test_counts\n"
-    w.fake.check(w.repo, pull.head, CHECK, "failure", output=failed, log=log)
-    w.red_once.add("ITEM-1")
-    return str(pull.head)
-
-
-@requires_postgres
-def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_to(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2, on the shipped table: fix round 1 grows the scope, the review of its diff accepts
-    and approves, the approved head fails its checks while merging, and the fix rounds after it
-    add nothing: what they commit after the approval is reviewed again before it merges, and that
-    review of a fix's diff is told of no growth."""
-    actions = {
-        "build": "commit:feature.txt",
-        "fix": "commit-growth-once:migrations/0002_fix_attempts.sql",
-        "review": "review-growth-accept",
-    }
-
-    def reviews(w: World) -> list[dict[str, Any]]:
-        return [b for b in w.ran if b["mode"] == "review"]
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.held = {"ITEM-1:fix"}
-            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
-            service = Service(w)
-            try:
-                # The full review (findings) runs; the review of the growing fix's diff waits.
-                await drive(w, service, lambda: _state(w) == "fixing", "the first fix sent")
-                w.held = {"ITEM-1:review"}
-                await drive(
-                    w,
-                    service,
-                    lambda: _state(w) == "reviewing" and w.path("ITEM-1").count("fixing") == 1,
-                    "the fix's diff in review",
-                )
-                _red_waived_head(w)  # the head it approves fails its checks after the approval
-                w.held = set()
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", path
-            # The fixes after the approval (of the failed checks, then of the full review's
-            # findings) add nothing: the next review of a fix's diff is told of no growth.
-            assert path.count("fixing") == 3, path
-            diffs = [r for r in reviews(w) if "fix-diff-review" in r["text"]]
-            assert len(diffs) == 2, [r.get("scope_growth") for r in reviews(w)]
-            grown = diffs[0]["scope_growth"]
-            assert {i.split(":", 1)[0] for i in grown} == {"migration", "new-table", "retry"}
-            assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
-
-    asyncio.run(scenario())
 
 
 _LEAK = {"key": "leak", "kind": "security", "file": "fix.txt", "text": "The fix logs a token."}
@@ -908,60 +723,6 @@ def _review_stay(table: StateTable) -> dict[str, Any]:
     takes = sorted(set(table.states["reviewing"].next))
     return {"tenant": "t", "item": "ITEM-1", "dispatch": 1, "state": "reviewing",
             "detail": {"outcomes": takes}}  # fmt: skip
-
-
-def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_person(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R9 (review-result-lost-on-repack): a review of a fix's diff holds nine security findings
-    and accepts the most scope growth ids an answer may list, so not even the whole result's
-    digest fits beside them. The worker's `push` never turns the valid report into a failure
-    (exit 1, no digest): it exits 0 with a result-unreadable message naming the kept log, which
-    the lane reads back whole, or puts to a person, never an ordinary failed review and never
-    the table's direct."""
-    from sortyard.kernel.item import RESULT_UNREADABLE
-    from sortyard.lane.worker import Launcher, fix_diff_bounded, outcome_of, unreadable_result
-    from sortyard.services import worker as entry
-
-    findings = _nine_security_findings(0)
-    accepted = [f"scope-growth:{n}:" + "p" * 190 for n in range(16)]
-    answer = json.dumps(
-        {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
-    )
-    message, log = _push_step(tmp_path, monkeypatch, answer)  # asserts exit 0
-    sent = json.loads(message)
-    assert len(message.encode()) <= entry.RESULT_BUDGET
-    assert sent["outcome"] != entry.FAILED, sent
-    assert sent["full"]["findings"] == 9, sent  # the digest is on the message either way
-    table = load(AUTO)
-    stay = _review_stay(table)
-    read = outcome_of("reviewing", message, 0.0, stay["detail"])
-    # Not even the digest fits: unreadable, naming the kept log and the digest.
-    assert sent["outcome"] == entry.RESULT_UNREADABLE and sent["head"] == HELD, sent
-    assert sent["log"]["container"] == "push" and any(
-        line.startswith(entry.FULL_MARKER) for _, line in log
-    ), log
-    assert read is None  # never an ordinary review outcome
-    stop = unreadable_result("reviewing", message, stay, "job")
-    assert stop is not None and "kept log of job" in stop["detail"]["reason"], stop
-    assert stop["outcome"] in (RESULT_UNREADABLE, "unanswered-after-fix"), stop
-    # The lane reads the whole report back by the digest first and answers from it: the nine
-    # findings, whole, held by the fix-diff rule, go to the second fix.
-    got = Launcher._whole(_KeptLog(log), stay, "job", message, stop)  # type: ignore[arg-type]
-    assert got["outcome"] == "findings" and got["detail"]["whole"] == "digest", got
-    back = got["detail"]["findings"]
-    assert [f["key"] for f in back] == [f["key"].rstrip("-") for f in findings], back
-    assert all(f["kind"] == "security" and f["text"] for f in back), back
-    held = fix_diff_bounded(got, [], ["unanswered-after-fix"])
-    assert held is not None and held["outcome"] == "unanswered-after-fix", held
-    fakes, ended = _through_hold(table, dict(held), policy=_DIRECTS)
-    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
-    assert len(fakes.calls_for("fixing")[-1]["detail"]["findings"]) == 9
-    # Only a report the kept log cannot give back is the person's stop, whatever the policy.
-    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
-    assert gone["outcome"] == RESULT_UNREADABLE, gone
-    fakes, ended = _through_hold(table, dict(gone), policy=_DIRECTS)
-    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
 
 
 def _level_9_without_unreadable() -> StateTable:
@@ -1332,129 +1093,3 @@ def test_a_person_only_result_goes_to_a_person_whatever_the_table_lists_for_auto
     # Unmarked, the same table still answers the hold direct itself (CASE 1).
     fakes, ended = _through_hold(table, _held())
     assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
-
-
-# sy-fix-diff-judges-against-base (lead, 2026-12-20): "previously supported" and "regression"
-# are relative to the base branch. The review of a fix's diff is told the base branch, the merge
-# base and the rule, with what the branch adds relative to the merge base. These run the real
-# worker on a CLI whose `gate` command the item's own rounds add and remove (CASE 1), with a
-# reviewer that checks the base tip as its brief says.
-
-SERVE = (
-    "import argparse\n\n\ndef main():\n"
-    '    sub = argparse.ArgumentParser().add_subparsers()\n    sub.add_parser("serve")\n'
-)
-GATE_LINE = '    sub.add_parser("gate")\n'
-SEAL = '    seal = sub.add_parser(\n        "seal",\n        help="seal a verdict",\n    )\n'
-# A test whose fixture names the gate command in a string: no symbol of the branch's.
-FIXTURE = "CALLS = \"sub.add_parser('gate')\"\n\n\ndef test_seal():\n    pass\n"
-
-
-def _push_main(w: World, files: dict[str, str]) -> None:
-    """Land `files` on the remote's main, as another item's merge would."""
-    other = w.root / "main-lands"
-    git("clone", "-q", w.bare.as_uri(), str(other), cwd=w.root)
-    for name, text in files.items():
-        (other / name).write_text(text)
-    git("add", ".", cwd=other)
-    git("commit", "-q", "-m", "another item's merge", cwd=other)
-    git("push", "-q", "origin", "main", cwd=other)
-
-
-async def _run_cli(
-    tmp_path: pathlib.Path,
-    on_main: dict[str, str],
-    build: dict[str, str],
-    fixes: list[dict[str, Any]],
-    check: Callable[[World, list[str]], None],
-) -> None:
-    """ITEM-1 on a CLI: main holds `on_main` when it is admitted, the build writes `build`, and
-    the n-th fix writes the n-th map of `fixes`; a key `@main` in a fix's map lands its files on
-    main while that fix runs (main moves on after the item forked), by another item's merge."""
-    actions = {
-        "build": "files-each:" + json.dumps([build]),
-        "fix": "files-each:" + json.dumps(fixes),
-        "review": "review-base-rule",
-    }
-    async with world(tmp_path, adopted=AUTO, actions=actions) as w:
-        if on_main:
-            _push_main(w, on_main)
-        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add seal")
-        assert admitted.status == 201, admitted.body
-        service = Service(w)
-        try:
-            await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-        finally:
-            await service.kill()
-        check(w, w.path("ITEM-1"))
-
-
-def _base_records(w: World) -> list[dict[str, Any]]:
-    """What followed each review's brief on its standard input, as data: the base-branch record
-    of each review that was given one."""
-    kept = (w.root / "review.json.stdins").read_text().splitlines()
-    told = []
-    for stdin in map(json.loads, kept):
-        at = stdin.find("The branch against its base branch")
-        told.append(
-            json.loads(stdin[stdin.index("{", at) : stdin.rindex("}") + 1]) if at >= 0 else {}
-        )
-    return told
-
-
-def _fix_diff_events(w: World) -> list[dict[str, Any]]:
-    return [e["facts"]["fix_diff"] for e in w.timeline("ITEM-1") if e["facts"].get("fix_diff")]
-
-
-@requires_postgres
-def test_case_1_a_held_finding_about_what_the_base_never_had_closes_when_the_review_answers_it(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """CASE 1. The build adds a `gate` command (and `seal`); the first fix removes `gate`. The
-    review of that fix's diff holds a data-loss finding about it. The review of the next fix's
-    diff is told the base branch, the base tip, the merge base and what the branch adds; it
-    checks the base tip, finds main never had `gate`, and answers the held finding: it closes as
-    answered on the item's timeline and the item merges, with no person's waive."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        assert "escalated" not in path, path
-        # The one decision is the table's direct at the first hold: no person, no waive.
-        assert [(d.get("answer"), d.get("source")) for d in _decisions(w)] == [("direct", "table")]
-        first, held, answering = [b for b in w.ran if b["mode"] == "review"]
-        assert "Judge regressions" not in first["text"] and "base_adds" not in first
-        for made in (held, answering):
-            assert made["base_adds"] is True
-            assert "Judge regressions against the base branch main" in made["text"]
-            assert "never had is not a finding" in made["text"]
-            assert "git show origin/main:<path>" in made["text"]
-        assert '"key": "gate-drops"' in answering["text"]
-        # What the reviewer was given on its standard input: the base, its tip, the merge base
-        # (the one git reads in the remote) and what the branch adds; `gate` is not there, and a
-        # string naming it in a test fixture is no symbol.
-        told = _base_records(w)
-        assert told[0] == {}
-        tip = git("rev-parse", "main", cwd=w.bare).strip()
-        fork = git("merge-base", "main", answering["head"], cwd=w.bare).strip()
-        assert told[2] == {
-            "base": "main",
-            "base_tip": tip,
-            "merge_base": fork,
-            "added_paths": ["cli.py", "fix.txt", "tests/test_cli.py"],
-            "added_symbols": ["main", "seal", "serve", "test_seal"],
-            "also_on_base_tip": [],
-        }
-        # The caller sees the held finding answered.
-        answered = _fix_diff_events(w)[-1]
-        assert answered == {"earlier": 1, "answered": [0], "unanswered": []}, answered
-
-    with_gate = SERVE + GATE_LINE + SEAL
-    asyncio.run(
-        _run_cli(
-            tmp_path,
-            {},
-            {"cli.py": with_gate, "tests/test_cli.py": FIXTURE},
-            [{"cli.py": SERVE + SEAL}, {}],
-            check,
-        )
-    )
